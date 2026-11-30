@@ -512,6 +512,7 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
           // Then, we compute the dequantized weight:
           // weight = weight.to(dtype=torch.float32)
           // weight_dequant = (weight - weight_zero_point) * weight_scale
+          Value channelScales = weightScale; // [M], for the bias below
           int64_t diffRank = weightShape.size() - weightScaleShape.size();
           for (int i = 1; i <= diffRank; i++) {
             Value cstDim = Torch::ConstantIntOp::create(
@@ -544,7 +545,8 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
           weight = Torch::AtenMulTensorOp::create(rewriter, loc, f32WeightType,
                                                   weight, weightScale);
 
-          // Converting the bias tensor to float32 type.
+          // Dequantizing the bias, whose scale is
+          // input_scale * weight_scale[c] and zero point 0.
           if (bias) {
             auto biasTy = dyn_cast<Torch::ValueTensorType>(bias.getType());
             if (!biasTy || !biasTy.hasSizes())
@@ -557,6 +559,10 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
                                                 /*non_blocking=*/cstFalse,
                                                 /*copy=*/cstFalse,
                                                 /*memory_format=*/none);
+            bias = Torch::AtenMulScalarOp::create(rewriter, loc, f32BiasType,
+                                                  bias, inputScale);
+            bias = Torch::AtenMulTensorOp::create(rewriter, loc, f32BiasType,
+                                                  bias, channelScales);
           }
 
         } else {
