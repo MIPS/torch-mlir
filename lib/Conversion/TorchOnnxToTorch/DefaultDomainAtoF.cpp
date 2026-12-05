@@ -1787,11 +1787,20 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
                 rewriter, loc, rewriter.getStringAttr("constant"));
             Value constantValue;
 
+            // A quantized input (from QLinearConv) is padded on its integer
+            // values with its zero point, the value that represents 0.0, and
+            // then wrapped again with the same scale and zero point.
+            auto quantizedInput = input.getDefiningOp<
+                Torch::Aten_MakePerTensorQuantizedTensorOp>();
+            Value padSource = quantizedInput ? quantizedInput.getSelf() : input;
             if (isa<IntegerType>(inputTensorType.getDtype()))
               constantValue = cstZero;
-            if (isa<FloatType>(inputTensorType.getDtype()))
+            else if (isa<FloatType>(inputTensorType.getDtype()))
               constantValue = Torch::ConstantFloatOp::create(
                   rewriter, loc, rewriter.getF64FloatAttr(0.0f));
+            else if (!quantizedInput)
+              return rewriter.notifyMatchFailure(
+                  binder.op, "unsupported input dtype for asymmetric padding");
 
             auto getPadOutputSizeForInput = [&](int64_t low, int64_t high,
                                                 int64_t inputSize) {
@@ -1814,10 +1823,25 @@ void mlir::torch::onnx_c::populateDefaultDomainAtoF(
             }
 
             auto padTy = rewriter.getType<Torch::ValueTensorType>(
-                newInputShape, inputTensorType.getDtype());
-            paddedInput =
-                Torch::AtenPadOp::create(rewriter, loc, padTy, input,
-                                         padsSizeList, modeVal, constantValue);
+                newInputShape,
+                cast<Torch::ValueTensorType>(padSource.getType()).getDtype());
+            if (quantizedInput) {
+              // aten.constant_pad_nd takes the zero point as an integer, so
+              // every uint8 value is kept (a float pad value is converted to
+              // the element type as a signed integer).
+              Value zeroPoint = quantizedInput.getZeroPoint();
+              paddedInput = Torch::AtenConstantPadNdOp::create(
+                  rewriter, loc, padTy, padSource, padsSizeList, zeroPoint);
+              paddedInput = Torch::Aten_MakePerTensorQuantizedTensorOp::create(
+                  rewriter, loc,
+                  rewriter.getType<Torch::ValueTensorType>(
+                      newInputShape, inputTensorType.getDtype()),
+                  paddedInput, quantizedInput.getScale(), zeroPoint);
+            } else {
+              paddedInput = Torch::AtenPadOp::create(rewriter, loc, padTy,
+                                                     padSource, padsSizeList,
+                                                     modeVal, constantValue);
+            }
           }
         }
 

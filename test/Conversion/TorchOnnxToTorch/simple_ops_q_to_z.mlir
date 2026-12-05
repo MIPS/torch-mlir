@@ -277,6 +277,45 @@ func.func @test_qlinearconv_weight_per_channel_quantization(%arg0: !torch.vtenso
 
 // -----
 
+// Asymmetric pads on a quantized input: the integer values are padded with
+// the input zero point, which represents 0.0, and quantized again; the
+// convolution itself has no padding. ONNX pads are [h0, w0, h1, w1], torch
+// pads [w0, w1, h0, h1].
+// CHECK-LABEL: @test_qlinearconv_asymmetric_pads
+func.func @test_qlinearconv_asymmetric_pads(%arg0: !torch.vtensor<[1,3,8,8],si8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],si8>, %arg3: !torch.vtensor<[4,3,3,3],si8>, %arg4: !torch.vtensor<[],f32>, %arg5: !torch.vtensor<[],si8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],si8>) -> !torch.vtensor<[1,4,4,5],si8> attributes {torch.onnx_meta.opset_version = 10 : si64} {
+  %0 = torch.operator "onnx.QLinearConv"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) {torch.onnx.kernel_shape = [3 : si64, 3 : si64], torch.onnx.pads = [0 : si64, 1 : si64, 2 : si64, 3 : si64], torch.onnx.strides = [2 : si64, 2 : si64]} : (!torch.vtensor<[1,3,8,8],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>, !torch.vtensor<[4,3,3,3],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>) -> !torch.vtensor<[1,4,4,5],si8>
+  // CHECK-DAG: %[[INPUT_ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],si8> -> !torch.int
+  // CHECK-DAG: %[[INPUT_SCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK: %[[H0:.+]] = torch.constant.int 0
+  // CHECK: %[[W0:.+]] = torch.constant.int 1
+  // CHECK: %[[H1:.+]] = torch.constant.int 2
+  // CHECK: %[[W1:.+]] = torch.constant.int 3
+  // CHECK: %[[ZERO:.+]] = torch.constant.int 0
+  // CHECK: %[[NO_PADDING:.+]] = torch.prim.ListConstruct %[[ZERO]], %[[ZERO]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[PADS:.+]] = torch.prim.ListConstruct %[[W0]], %[[W1]], %[[H0]], %[[H1]] : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[PADDED:.+]] = torch.aten.constant_pad_nd %arg0, %[[PADS]], %[[INPUT_ZP]] : !torch.vtensor<[1,3,8,8],si8>, !torch.list<int>, !torch.int -> !torch.vtensor<[1,3,10,12],si8>
+  // CHECK: %[[INPUT:.+]] = torch.aten._make_per_tensor_quantized_tensor %[[PADDED]], %[[INPUT_SCALE]], %[[INPUT_ZP]] : !torch.vtensor<[1,3,10,12],si8>, !torch.float, !torch.int -> !torch.vtensor<[1,3,10,12],!torch.qint8>
+  // CHECK: torch.aten.convolution %[[INPUT]], %{{.+}}, %{{.+}}, %{{.+}}, %[[NO_PADDING]], {{.*}} -> !torch.vtensor<[1,4,4,5],!torch.qint32>
+  return %0 : !torch.vtensor<[1,4,4,5],si8>
+}
+
+// -----
+
+// The same through auto_pad, for a uint8 input whose zero point does not fit
+// in int8. The pads of SAME_UPPER are computed in the IR, so the padded shape
+// is only known after folding.
+// CHECK-LABEL: @test_qlinearconv_auto_pad_u8
+func.func @test_qlinearconv_auto_pad_u8(%arg0: !torch.vtensor<[1,3,9,9],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[4,3,3,3],ui8>, %arg4: !torch.vtensor<[],f32>, %arg5: !torch.vtensor<[],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,4,5,5],ui8> attributes {torch.onnx_meta.opset_version = 10 : si64} {
+  %0 = torch.operator "onnx.QLinearConv"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) {torch.onnx.auto_pad = "SAME_UPPER", torch.onnx.kernel_shape = [3 : si64, 3 : si64], torch.onnx.strides = [2 : si64, 2 : si64]} : (!torch.vtensor<[1,3,9,9],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[4,3,3,3],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,4,5,5],ui8>
+  // CHECK-DAG: %[[INPUT_ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK: %[[PADDED:.+]] = torch.aten.constant_pad_nd %arg0, %{{.+}}, %[[INPUT_ZP]] : !torch.vtensor<[1,3,9,9],ui8>, !torch.list<int>, !torch.int -> !torch.vtensor<[1,3,?,?],ui8>
+  // CHECK: %[[INPUT:.+]] = torch.aten._make_per_tensor_quantized_tensor %[[PADDED]], %{{.+}}, %[[INPUT_ZP]] : !torch.vtensor<[1,3,?,?],ui8>, !torch.float, !torch.int -> !torch.vtensor<[1,3,?,?],!torch.quint8>
+  // CHECK: torch.aten.convolution %[[INPUT]], {{.*}} -> !torch.vtensor<[1,4,5,5],!torch.qint32>
+  return %0 : !torch.vtensor<[1,4,5,5],ui8>
+}
+
+// -----
+
 // CHECK-LABEL: @test_qlinearmatmul_2D
 func.func @test_qlinearmatmul_2D(%arg0: !torch.vtensor<[2,4],ui8>, %arg1: !torch.vtensor<[1],f32>, %arg2: !torch.vtensor<[1],ui8>, %arg3: !torch.vtensor<[4,3],ui8>, %arg4: !torch.vtensor<[1],f32>, %arg5: !torch.vtensor<[1],ui8>, %arg6: !torch.vtensor<[1],f32>, %arg7: !torch.vtensor<[1],ui8>) -> !torch.vtensor<[2,3],ui8> attributes {torch.onnx_meta.ir_version = 5 : si64, torch.onnx_meta.opset_version = 10 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
   %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,4],ui8>, !torch.vtensor<[1],f32>, !torch.vtensor<[1],ui8>, !torch.vtensor<[4,3],ui8>, !torch.vtensor<[1],f32>, !torch.vtensor<[1],ui8>, !torch.vtensor<[1],f32>, !torch.vtensor<[1],ui8>) -> !torch.vtensor<[2,3],ui8>
