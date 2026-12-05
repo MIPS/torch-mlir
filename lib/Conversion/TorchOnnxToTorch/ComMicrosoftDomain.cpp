@@ -2407,4 +2407,214 @@ void mlir::torch::onnx_c::populateComMicrosoftDomain(
         rewriter.replaceOp(binder.op, quantizedC);
         return success();
       });
+  patterns.onOp(
+      "QGemm", 1, [](OpBinder binder, ConversionPatternRewriter &rewriter) {
+        // Y = alpha * (A' * B' + C'), where A' and B' are the dequantized,
+        // optionally transposed inputs and C' is the optional int32 bias, with
+        // scale a_scale * b_scale and zero point 0. Y is quantized with
+        // (y_scale, y_zero_point) when both are given and is f32 otherwise.
+        Location loc = binder.getLoc();
+        Torch::ValueTensorType resultType;
+        Value a, aScale, aZp, b, bScale, bZp;
+        float alpha;
+        int64_t transA, transB;
+        if (binder.tensorOperandAtIndex(a, 0) ||
+            binder.tensorOperandAtIndex(aScale, 1) ||
+            binder.tensorOperandAtIndex(aZp, 2) ||
+            binder.tensorOperandAtIndex(b, 3) ||
+            binder.tensorOperandAtIndex(bScale, 4) ||
+            binder.tensorOperandAtIndex(bZp, 5) ||
+            binder.tensorResultType(resultType) ||
+            binder.f32FloatAttr(alpha, "alpha", 1.0f) ||
+            binder.s64IntegerAttr(transA, "transA", 0) ||
+            binder.s64IntegerAttr(transB, "transB", 0))
+          return failure();
+
+        // Optional inputs keep their positions: an absent one is either
+        // missing from the end of the operand list or a `none` operand.
+        Value c, yScale, yZp;
+        bool hasC = succeeded(binder.tensorOperandAtIndex(c, 6));
+        bool hasYScale = succeeded(binder.tensorOperandAtIndex(yScale, 7));
+        bool hasYZp = succeeded(binder.tensorOperandAtIndex(yZp, 8));
+        if (binder.op->getNumOperands() > 9 || hasYScale != hasYZp)
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected at most 9 operands, with y_scale and "
+                         "y_zero_point both present or both absent");
+
+        auto aTy = cast<Torch::ValueTensorType>(a.getType());
+        auto bTy = cast<Torch::ValueTensorType>(b.getType());
+        auto is8Bit = [](Type dtype) {
+          return dtype &&
+                 (dtype.isSignedInteger(8) || dtype.isUnsignedInteger(8));
+        };
+        if (!aTy.hasSizes() || aTy.getSizes().size() != 2 ||
+            !is8Bit(aTy.getOptionalDtype()) || !bTy.hasSizes() ||
+            bTy.getSizes().size() != 2 || !is8Bit(bTy.getOptionalDtype()) ||
+            !resultType.hasSizes())
+          return rewriter.notifyMatchFailure(
+              binder.op,
+              "expected 2-D int8 or uint8 inputs and a sized result");
+        Type resultDtype = resultType.getOptionalDtype();
+        if (hasYScale ? !is8Bit(resultDtype)
+                      : !(resultDtype && resultDtype.isF32()))
+          return rewriter.notifyMatchFailure(
+              binder.op, "expected an 8-bit result with y_scale and "
+                         "y_zero_point, or an f32 result without them");
+        if (hasC) {
+          auto cTy = cast<Torch::ValueTensorType>(c.getType());
+          if (!cTy.hasSizes() || !cTy.hasDtype() ||
+              !cTy.getDtype().isSignedInteger(32))
+            return rewriter.notifyMatchFailure(binder.op,
+                                               "expected an si32 bias C");
+        }
+
+        // A and Y are quantized per tensor; B per tensor or per column of B'.
+        int64_t n = bTy.getSizes()[transB ? 0 : 1];
+        Type f32Type = rewriter.getF32Type();
+        auto isPerTensor = [&](Value scale, Value zp, Type zpDtype) {
+          return succeeded(matchQParam(binder, rewriter, scale, f32Type, 1)) &&
+                 succeeded(matchQParam(binder, rewriter, zp, zpDtype, 1));
+        };
+        if (!isPerTensor(aScale, aZp, aTy.getDtype()) ||
+            (hasYScale && !isPerTensor(yScale, yZp, resultDtype)))
+          return failure();
+        FailureOr<int64_t> bScaleLength =
+            matchQParam(binder, rewriter, bScale, f32Type, n);
+        FailureOr<int64_t> bZpLength =
+            matchQParam(binder, rewriter, bZp, bTy.getDtype(), n);
+        if (failed(bScaleLength) || failed(bZpLength))
+          return failure();
+        // With one zero point for all of B (per tensor, or one constant for
+        // every column), the product stays in integers.
+        std::optional<int64_t> bUniformZp;
+        if (*bZpLength != 1)
+          bUniformZp = getUniformConstantZeroPoint(bZp);
+        bool integerProduct = *bZpLength == 1 || bUniformZp;
+        if (!integerProduct && *bScaleLength == 1)
+          return rewriter.notifyMatchFailure(
+              binder.op, "Unimplemented: per-column b_zero_point with a "
+                         "per-tensor b_scale");
+
+        if ((transA &&
+             failed(createTorchTransposeOp(rewriter, loc, a, 0, 1, a))) ||
+            (transB &&
+             failed(createTorchTransposeOp(rewriter, loc, b, 0, 1, b))))
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "failed to transpose A or B");
+        Value aScaleVal, aZpVal, yScaleVal, yZpVal;
+        if (failed(extractPerTensorQuantizationArguments(
+                rewriter, loc, aScale, aZp, aScaleVal, aZpVal)) ||
+            (hasYScale && failed(extractPerTensorQuantizationArguments(
+                              rewriter, loc, yScale, yZp, yScaleVal, yZpVal))))
+          return rewriter.notifyMatchFailure(
+              binder.op, "failed to extract the a or y quantization");
+
+        auto yTy = rewriter.getType<Torch::ValueTensorType>(
+            resultType.getSizes(), f32Type);
+        Value y, outScale = yScaleVal;
+        if (integerProduct) {
+          // aten.mm runs on the integer values and uses only the zero points,
+          // so B is wrapped at scale 1.0. As in onnxruntime, the int32
+          // accumulator plus C is then scaled by one f32 multiplier per
+          // column, ((alpha * a_scale) * b_scale[n]) / y_scale, which leaves Y
+          // in output steps (quantized at scale 1.0 below).
+          Value bZpVal = bUniformZp
+                             ? Value(Torch::ConstantIntOp::create(rewriter, loc,
+                                                                  *bUniformZp))
+                             : Value(Torch::AtenItemOp::create(
+                                   rewriter, loc,
+                                   rewriter.getType<Torch::IntType>(), bZp));
+          Value cstOneF = Torch::ConstantFloatOp::create(
+              rewriter, loc, rewriter.getF64FloatAttr(1.0));
+          auto makePerTensor = [&](Value v, Value scale, Value zp) -> Value {
+            return Torch::Aten_MakePerTensorQuantizedTensorOp::create(
+                rewriter, loc, getQTorchTypeFromTorchIntType(v.getType()), v,
+                scale, zp);
+          };
+          auto accTy = rewriter.getType<Torch::ValueTensorType>(
+              resultType.getSizes(),
+              rewriter.getIntegerType(32, /*isSigned=*/true));
+          Value acc = Torch::AtenMmOp::create(
+              rewriter, loc, accTy, makePerTensor(a, aScaleVal, aZpVal),
+              makePerTensor(b, cstOneF, bZpVal));
+          if (hasC)
+            acc = Torch::AtenAddTensorOp::create(
+                rewriter, loc, accTy, acc, c,
+                Torch::ConstantIntOp::create(rewriter, loc, 1));
+
+          Value alphaAScale = aScale;
+          if (alpha != 1.0f)
+            alphaAScale = Torch::AtenMulScalarOp::create(
+                rewriter, loc, aScale.getType(), aScale,
+                Torch::ConstantFloatOp::create(
+                    rewriter, loc, rewriter.getF64FloatAttr(alpha)));
+          // b_scale is [], [1] or [N] and a_scale [] or [1].
+          Type multiplierTy =
+              cast<Torch::ValueTensorType>(bScale.getType()).getSizes().empty()
+                  ? aScale.getType()
+                  : bScale.getType();
+          Value multiplier = Torch::AtenMulTensorOp::create(
+              rewriter, loc, multiplierTy, bScale, alphaAScale);
+          if (hasYScale) {
+            multiplier = Torch::AtenDivScalarOp::create(
+                rewriter, loc, multiplierTy, multiplier, yScaleVal);
+            outScale = cstOneF;
+          }
+          y = Torch::AtenMulTensorOp::create(
+              rewriter, loc, yTy,
+              Torch::convertTensorToDtype(rewriter, loc, acc, f32Type),
+              multiplier);
+        } else {
+          // Per-column zero points that are not one constant: the product of
+          // the dequantized inputs.
+          FailureOr<QuantizedTensorInfo> bInfo =
+              matchQuantizedTensor(binder, rewriter, b, bScale, bZp);
+          Value aDequant;
+          if (failed(bInfo) ||
+              failed(createDequantizeTensor(rewriter, loc, a, aScaleVal, aZpVal,
+                                            aDequant)))
+            return rewriter.notifyMatchFailure(binder.op,
+                                               "failed to dequantize A or B");
+          y = Torch::AtenMmOp::create(
+              rewriter, loc, yTy, aDequant,
+              createMatMulIntegerToFloatDequantize(rewriter, loc, *bInfo));
+          if (hasC) {
+            // C' = C * (a_scale * b_scale[n]); its shape is C's broadcast
+            // with [N].
+            auto cTy = cast<Torch::ValueTensorType>(c.getType());
+            SmallVector<int64_t> cShape(cTy.getSizes());
+            if (cShape.empty())
+              cShape.push_back(n);
+            else if (cShape.back() == 1)
+              cShape.back() = n;
+            Value biasScale = Torch::AtenMulScalarOp::create(
+                rewriter, loc, bScale.getType(), bScale, aScaleVal);
+            Value cDequant = Torch::AtenMulTensorOp::create(
+                rewriter, loc,
+                rewriter.getType<Torch::ValueTensorType>(cShape, f32Type),
+                Torch::convertTensorToDtype(rewriter, loc, c, f32Type),
+                biasScale);
+            y = Torch::AtenAddTensorOp::create(
+                rewriter, loc, yTy, y, cDequant,
+                Torch::ConstantIntOp::create(rewriter, loc, 1));
+          }
+          if (alpha != 1.0f)
+            y = Torch::AtenMulScalarOp::create(
+                rewriter, loc, yTy, y,
+                Torch::ConstantFloatOp::create(
+                    rewriter, loc, rewriter.getF64FloatAttr(alpha)));
+        }
+
+        if (!hasYScale) {
+          rewriter.replaceOp(binder.op, y);
+          return success();
+        }
+        Value quantizedY;
+        if (failed(createQuantizeTensor(rewriter, loc, y, outScale, yZpVal,
+                                        resultType, quantizedY)))
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "failed to quantize the result");
+        rewriter.replaceOp(binder.op, quantizedY);
+        return success();
+      });
 }
