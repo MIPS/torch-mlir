@@ -4212,6 +4212,64 @@ func.func @test_qlinear_sigmoid(%arg0: !torch.vtensor<[?,?],ui8>, %arg1: !torch.
 
 // -----
 
+// CHECK-LABEL: @test_qlinear_softmax(
+func.func @test_qlinear_softmax(%arg0: !torch.vtensor<[3,5,7],si8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],si8>, %arg3: !torch.vtensor<[],f32>, %arg4: !torch.vtensor<[],si8>) -> !torch.vtensor<[3,5,7],si8> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 21 : si64} {
+  %0 = torch.operator "onnx.QLinearSoftmax"(%arg0, %arg1, %arg2, %arg3, %arg4) {torch.onnx.axis = -1 : si64, torch.onnx.opset = 21 : si64} : (!torch.vtensor<[3,5,7],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>) -> !torch.vtensor<[3,5,7],si8>
+  // CHECK-DAG: %[[XSCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[XZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],si8> -> !torch.int
+  // CHECK-DAG: %[[YSCALE:.+]] = torch.aten.item %arg3 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[YZP:.+]] = torch.aten.item %arg4 : !torch.vtensor<[],si8> -> !torch.int
+  // CHECK: %[[X_F32:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[XSCALE]], %[[XZP]], %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[3,5,7],si8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.none -> !torch.vtensor<[3,5,7],f32>
+  // CHECK: %[[AXIS:.+]] = torch.constant.int 2
+  // CHECK: %[[NONE:.+]] = torch.constant.none
+  // CHECK: %[[SOFTMAX:.+]] = torch.aten.softmax.int %[[X_F32]], %[[AXIS]], %[[NONE]] : !torch.vtensor<[3,5,7],f32>, !torch.int, !torch.none -> !torch.vtensor<[3,5,7],f32>
+  // CHECK: %[[OUT:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[SOFTMAX]], %[[YSCALE]], %[[YZP]], %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[3,5,7],f32>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[3,5,7],si8>
+  // CHECK: return %[[OUT]]
+  return %0 : !torch.vtensor<[3,5,7],si8>
+}
+
+// -----
+
+// Before opset 13 the last axis is accepted: a Softmax over every dimension
+// from it on is the softmax along it.
+// CHECK-LABEL: @test_qlinear_softmax_opset11_last_axis(
+func.func @test_qlinear_softmax_opset11_last_axis(%arg0: !torch.vtensor<[3,5,7],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[],f32>, %arg4: !torch.vtensor<[],ui8>) -> !torch.vtensor<[3,5,7],ui8> attributes {torch.onnx_meta.opset_version = 11 : si64} {
+  %0 = torch.operator "onnx.QLinearSoftmax"(%arg0, %arg1, %arg2, %arg3, %arg4) {torch.onnx.axis = 2 : si64, torch.onnx.opset = 11 : si64} : (!torch.vtensor<[3,5,7],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[3,5,7],ui8>
+  // CHECK: %[[AXIS:.+]] = torch.constant.int 2{{$}}
+  // CHECK: torch.aten.softmax.int %{{.+}}, %[[AXIS]], %{{.+}} : !torch.vtensor<[3,5,7],f32>, !torch.int, !torch.none -> !torch.vtensor<[3,5,7],f32>
+  // CHECK: torch.quantized_decomposed.quantize_per_tensor {{.*}} -> !torch.vtensor<[3,5,7],ui8>
+  return %0 : !torch.vtensor<[3,5,7],ui8>
+}
+
+// -----
+
+// Without an axis attribute the softmax is along the last dimension, for
+// every opset, as in onnxruntime.
+// CHECK-LABEL: @test_qlinear_softmax_opset11_default_axis(
+func.func @test_qlinear_softmax_opset11_default_axis(%arg0: !torch.vtensor<[3,5,7],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[],f32>, %arg4: !torch.vtensor<[],ui8>) -> !torch.vtensor<[3,5,7],ui8> attributes {torch.onnx_meta.opset_version = 11 : si64} {
+  %0 = torch.operator "onnx.QLinearSoftmax"(%arg0, %arg1, %arg2, %arg3, %arg4) {torch.onnx.opset = 11 : si64} : (!torch.vtensor<[3,5,7],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[3,5,7],ui8>
+  // CHECK: %[[AXIS:.+]] = torch.constant.int 2{{$}}
+  // CHECK: torch.aten.softmax.int %{{.+}}, %[[AXIS]], %{{.+}} : !torch.vtensor<[3,5,7],f32>, !torch.int, !torch.none -> !torch.vtensor<[3,5,7],f32>
+  return %0 : !torch.vtensor<[3,5,7],ui8>
+}
+
+// -----
+
+// Without x_zero_point the input is dequantized with zero point 0; softmax does
+// not depend on it.
+// CHECK-LABEL: @test_qlinear_softmax_no_x_zero_point(
+func.func @test_qlinear_softmax_no_x_zero_point(%arg0: !torch.vtensor<[3,5,7],ui8>, %arg1: !torch.vtensor<[],f32>, %arg3: !torch.vtensor<[],f32>, %arg4: !torch.vtensor<[],ui8>) -> !torch.vtensor<[3,5,7],ui8> attributes {torch.onnx_meta.opset_version = 13 : si64} {
+  %none = torch.constant.none
+  %0 = torch.operator "onnx.QLinearSoftmax"(%arg0, %arg1, %none, %arg3, %arg4) {torch.onnx.axis = -1 : si64, torch.onnx.opset = 13 : si64} : (!torch.vtensor<[3,5,7],ui8>, !torch.vtensor<[],f32>, !torch.none, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[3,5,7],ui8>
+  // CHECK-DAG: %[[XSCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[XZP:.+]] = torch.constant.int 0
+  // CHECK: torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[XSCALE]], %[[XZP]], {{.*}} -> !torch.vtensor<[3,5,7],f32>
+  // CHECK: torch.aten.softmax.int
+  return %0 : !torch.vtensor<[3,5,7],ui8>
+}
+
+// -----
+
 // CHECK-LABEL: @test_qlinearAveragePool(
 // CHECK-SAME:                   %[[X:[0-9]+|[a-zA-Z$._-][a-zA-Z0-9$._-]*]]: !torch.vtensor<[1,128,56,56],ui8>,
 // CHECK-SAME:                   %[[X_SCALE:[0-9]+|[a-zA-Z$._-][a-zA-Z0-9$._-]*]]: !torch.vtensor<[],f32>,
