@@ -140,6 +140,11 @@ LogicalResult extractPerTensorQuantizationArguments(
     ConversionPatternRewriter &rewriter, Location loc, Value inScale,
     Value inZeroPoint, Value &outScale, Value &outZeroPoint);
 
+/// Returns the zero point of a zero-point tensor produced by `onnx.Constant`
+/// whose elements are all equal, such as the per-channel zero points of
+/// symmetric weights, and std::nullopt otherwise.
+std::optional<int64_t> getUniformConstantZeroPoint(Value zeroPoint);
+
 /// This utility takes as input an integer tensor along with its per-tensor
 /// affine quantization parameters (scale, zero point) and dequantizes it to
 /// a floating point tensor using `quantized_decomposed.dequantize_per_tensor`
