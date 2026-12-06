@@ -183,6 +183,21 @@ LogicalResult mlir::torch::onnx_c::extractPerTensorQuantizationArguments(
   return success();
 }
 
+std::optional<int64_t>
+mlir::torch::onnx_c::getUniformConstantZeroPoint(Value zeroPoint) {
+  SmallVector<int64_t> values;
+  if (!matchPattern(zeroPoint, m_OnnxListOfConstantInts(values)) ||
+      values.empty() || !llvm::all_equal(values))
+    return std::nullopt;
+  // The matcher sign-extends the stored values.
+  auto dtype = dyn_cast_or_null<IntegerType>(
+      cast<Torch::ValueTensorType>(zeroPoint.getType()).getOptionalDtype());
+  if (dtype && dtype.isUnsigned())
+    return static_cast<int64_t>(
+        llvm::maskTrailingOnes<uint64_t>(dtype.getWidth()) & values.front());
+  return values.front();
+}
+
 LogicalResult mlir::torch::onnx_c::createDequantizeTensor(
     ConversionPatternRewriter &rewriter, Location loc, Value input, Value scale,
     Value zeroPoint, Value &output) {
