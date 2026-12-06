@@ -438,7 +438,7 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
 
         // The onnx's QLinearConv op allows per channel quantization only for
         // the weight tensor for axis = 0.
-        bool isPerChannelQuantization = false;
+        bool useFloatConvolution = false;
         auto weightTy = dyn_cast<Torch::ValueTensorType>(weight.getType());
         auto weightScaleTy =
             dyn_cast<Torch::ValueTensorType>(weightScale.getType());
@@ -452,22 +452,41 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
         ArrayRef<int64_t> weightShape(weightTy.getSizes());
         SmallVector<int64_t> weightScaleShape(weightScaleTy.getSizes());
         SmallVector<int64_t> weightZpShape(weightZpTy.getSizes());
-        if (weightScaleShape.size() == 0 ||
-            llvm::all_of(weightScaleShape, [](int64_t s) { return s == 1; })) {
+        bool isPerTensorWeight =
+            llvm::all_of(weightScaleShape, [](int64_t s) { return s == 1; });
+        bool isPerChannelWeight = weightScaleShape.size() == 1 &&
+                                  weightScaleShape[0] != Torch::kUnknownSize &&
+                                  weightScaleShape[0] == weightShape[0];
+        // Per-channel weight scales with one constant zero point for all
+        // channels (onnxruntime requires that): the convolution runs on the
+        // integer values as in the per-tensor case, with the weight wrapped at
+        // scale 1.0, and the scales are applied to its int32 accumulator. The
+        // quantized convolution downstream handles 2-D convolutions and
+        // ungrouped 3-D ones; other shapes keep the f32 path.
+        int64_t group;
+        if (binder.s64IntegerAttr(group, "group", 1))
+          return failure();
+        bool hasIntegerConv =
+            weightShape.size() == 4 || (weightShape.size() == 5 && group == 1);
+        std::optional<int64_t> uniformWeightZp;
+        if (!isPerTensorWeight && isPerChannelWeight && hasIntegerConv &&
+            resultType.hasSizes())
+          uniformWeightZp = getUniformConstantZeroPoint(weightZp);
+        if (isPerTensorWeight) {
           weightZp = extract(weightZp);
           weightScale = extract(weightScale);
           weight = makePerTensor(weight, weightScale, weightZp);
-        } else if (weightScaleShape.size() == 1 &&
-                   weightScaleShape[0] != Torch::kUnknownSize &&
-                   weightScaleShape[0] == weightShape[0]) {
-          // Since the convolution operation in the downstream pipeline
-          // ("Linalg") does not support the per-channel quantization, hence for
-          // this particular case we perform the convolution over the
-          // dequantized input and weight instead of relying on the downstream
-          // pipeline to handle this. This code can be removed and made similar
-          // to the other paths in this lowering once the per-channel
-          // quantization support is added in the downstream pipeline.
-          isPerChannelQuantization = true;
+        } else if (uniformWeightZp) {
+          Value cstOne = Torch::ConstantFloatOp::create(
+              rewriter, loc, rewriter.getF64FloatAttr(1.0));
+          Value zp =
+              Torch::ConstantIntOp::create(rewriter, loc, *uniformWeightZp);
+          weight = makePerTensor(weight, cstOne, zp);
+        } else if (isPerChannelWeight) {
+          // Zero points that are not one constant: the convolution runs on the
+          // dequantized input and weight in f32, since the quantized
+          // convolution downstream ("Linalg") is per tensor only.
+          useFloatConvolution = true;
 
           auto inputTy = dyn_cast<Torch::ValueTensorType>(input.getType());
           if (!inputTy || !inputTy.hasSizes())
@@ -512,6 +531,7 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
           // Then, we compute the dequantized weight:
           // weight = weight.to(dtype=torch.float32)
           // weight_dequant = (weight - weight_zero_point) * weight_scale
+          Value channelScales = weightScale; // [M], for the bias below
           int64_t diffRank = weightShape.size() - weightScaleShape.size();
           for (int i = 1; i <= diffRank; i++) {
             Value cstDim = Torch::ConstantIntOp::create(
@@ -544,7 +564,8 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
           weight = Torch::AtenMulTensorOp::create(rewriter, loc, f32WeightType,
                                                   weight, weightScale);
 
-          // Converting the bias tensor to float32 type.
+          // Dequantizing the bias, whose scale is
+          // input_scale * weight_scale[c] and zero point 0.
           if (bias) {
             auto biasTy = dyn_cast<Torch::ValueTensorType>(bias.getType());
             if (!biasTy || !biasTy.hasSizes())
@@ -557,14 +578,19 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
                                                 /*non_blocking=*/cstFalse,
                                                 /*copy=*/cstFalse,
                                                 /*memory_format=*/none);
+            bias = Torch::AtenMulScalarOp::create(rewriter, loc, f32BiasType,
+                                                  bias, inputScale);
+            bias = Torch::AtenMulTensorOp::create(rewriter, loc, f32BiasType,
+                                                  bias, channelScales);
           }
 
         } else {
-          llvm_unreachable("Unidentified case for weight quantization for "
-                           "Onnx.QLinearConv op");
+          return rewriter.notifyMatchFailure(
+              binder.op, "Unimplemented: weight quantization other than per "
+                         "tensor or per output channel");
         }
 
-        if (!isPerChannelQuantization)
+        if (!useFloatConvolution)
           input = makePerTensor(input, inputScale, inputZp);
 
         llvm::SmallVector<Value> newOperands = {input, weight};
@@ -575,12 +601,11 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
         for (auto namedAttr : binder.op->getAttrDictionary()) {
           if (namedAttr.getName().getValue().compare("name") == 0)
             continue;
-          llvm::errs() << namedAttr.getName() << "\n";
           newAttributes.push_back(namedAttr);
         }
 
         Type convDtype =
-            isPerChannelQuantization
+            useFloatConvolution
                 ? cast<Type>(rewriter.getF32Type())
                 : cast<Type>(rewriter.getType<Torch::QInt32Type>());
         auto outputTy = rewriter.getType<Torch::ValueTensorType>(
@@ -593,7 +618,41 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
                                       binder.op->getRegions().size())
                 .getResult(0);
 
-        if (!isPerChannelQuantization) {
+        if (uniformWeightZp) {
+          // Requantize the int32 accumulator as onnxruntime does, with one f32
+          // multiplier per output channel, (input_scale * weight_scale[c]) /
+          // output_scale. The result is in output steps, so it is quantized
+          // at scale 1.0 below.
+          Value acc = Torch::AtenIntReprOp::create(
+              rewriter, loc,
+              rewriter.getType<Torch::ValueTensorType>(
+                  resultType.getSizes(),
+                  rewriter.getIntegerType(32, /*isSigned=*/true)),
+              output);
+          acc = Torch::convertTensorToDtype(rewriter, loc, acc,
+                                            rewriter.getF32Type());
+          Value multiplier = Torch::AtenMulScalarOp::create(
+              rewriter, loc, weightScaleTy, weightScale, inputScale);
+          multiplier = Torch::AtenDivScalarOp::create(
+              rewriter, loc, weightScaleTy, multiplier, outputScale);
+          // [M] -> [1, M, 1, ..., 1], along the channel dimension of acc.
+          SmallVector<int64_t> multiplierShape = {weightShape[0]};
+          auto unsqueeze = [&](int64_t dim) {
+            multiplierShape.insert(multiplierShape.begin() + dim, 1);
+            multiplier = Torch::AtenUnsqueezeOp::create(
+                rewriter, loc,
+                weightScaleTy.getWithSizesAndDtype(
+                    multiplierShape, weightScaleTy.getOptionalDtype()),
+                multiplier, Torch::ConstantIntOp::create(rewriter, loc, dim));
+          };
+          unsqueeze(0);
+          for (size_t dim = 2; dim < weightShape.size(); ++dim)
+            unsqueeze(dim);
+          output = Torch::AtenMulTensorOp::create(rewriter, loc, acc.getType(),
+                                                  acc, multiplier);
+          outputScale = Torch::ConstantFloatOp::create(
+              rewriter, loc, rewriter.getF64FloatAttr(1.0));
+        } else if (!useFloatConvolution) {
           Value outScale = Torch::AtenMulFloatOp::create(
               rewriter, binder.getLoc(), rewriter.getType<Torch::FloatType>(),
               inputScale, weightScale);

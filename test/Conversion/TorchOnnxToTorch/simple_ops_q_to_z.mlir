@@ -252,6 +252,8 @@ func.func @test_qlinearconv_weight_per_channel_quantization(%arg0: !torch.vtenso
   // CHECK:           %[[VAL_30:.*]] = torch.aten.sub.Tensor %[[F32_WEIGHT]], %[[WEIGHT_ZP]], %float1.000000e00 : !torch.vtensor<[64,3,7,7],f32>, !torch.vtensor<[64,1,1,1],si8>, !torch.float -> !torch.vtensor<[64,3,7,7],f32>
   // CHECK:           %[[DEQUANT_WEIGHT:.*]] = torch.aten.mul.Tensor %[[VAL_30]], %[[WEIGHT_SCALE]] : !torch.vtensor<[64,3,7,7],f32>, !torch.vtensor<[64,1,1,1],f32> -> !torch.vtensor<[64,3,7,7],f32>
   // CHECK:           %[[F32_BIAS:.*]] = torch.aten.to.dtype %arg8, %[[F32DTYPE]], %[[FALSE]], %[[FALSE]], %[[NONE]] : !torch.vtensor<[64],si32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[64],f32>
+  // CHECK:           %[[SCALED_BIAS:.*]] = torch.aten.mul.Scalar %[[F32_BIAS]], %[[INPUT_SCALE]] : !torch.vtensor<[64],f32>, !torch.float -> !torch.vtensor<[64],f32>
+  // CHECK:           %[[DEQUANT_BIAS:.*]] = torch.aten.mul.Tensor %[[SCALED_BIAS]], %arg4 : !torch.vtensor<[64],f32>, !torch.vtensor<[64],f32> -> !torch.vtensor<[64],f32>
   // CHECK:           %[[VAL_33:.*]] = torch.constant.int 3
   // CHECK:           %[[VAL_34:.*]] = torch.constant.int 3
   // CHECK:           %[[VAL_40:.*]] = torch.constant.int 0
@@ -265,12 +267,141 @@ func.func @test_qlinearconv_weight_per_channel_quantization(%arg0: !torch.vtenso
   // CHECK:           %[[STRIDE:.*]] = torch.prim.ListConstruct %[[VAL_40]], %[[VAL_40]] : (!torch.int, !torch.int) -> !torch.list<int>
   // CHECK:           %[[TRANSPOSED:.*]] = torch.constant.bool false
   // CHECK:           %[[GROUPS:.*]] = torch.constant.int 1
-  // CHECK:           %[[CONV:.*]] = torch.aten.convolution %[[DEQUANT_INPUT]], %[[DEQUANT_WEIGHT]], %[[F32_BIAS]], %[[DILATION]], %[[PAD]], %[[KERNEL]], %[[TRANSPOSED]], %[[STRIDE]], %[[GROUPS]] : !torch.vtensor<[?,3,224,224],f32>, !torch.vtensor<[64,3,7,7],f32>, !torch.vtensor<[64],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[?,64,112,112],f32>
+  // CHECK:           %[[CONV:.*]] = torch.aten.convolution %[[DEQUANT_INPUT]], %[[DEQUANT_WEIGHT]], %[[DEQUANT_BIAS]], %[[DILATION]], %[[PAD]], %[[KERNEL]], %[[TRANSPOSED]], %[[STRIDE]], %[[GROUPS]] : !torch.vtensor<[?,3,224,224],f32>, !torch.vtensor<[64,3,7,7],f32>, !torch.vtensor<[64],f32>, !torch.list<int>, !torch.list<int>, !torch.list<int>, !torch.bool, !torch.list<int>, !torch.int -> !torch.vtensor<[?,64,112,112],f32>
   // CHECK:           %[[DTYPE:.*]] = torch.constant.int 13
   // CHECK:           %[[QUANT:.*]] = torch.aten.quantize_per_tensor %[[CONV]], %[[OUTPUT_SCALE]], %[[OUTPUT_ZP]], %[[DTYPE]] : !torch.vtensor<[?,64,112,112],f32>, !torch.float, !torch.int, !torch.int -> !torch.vtensor<[?,64,112,112],!torch.quint8>
   // CHECK:           %[[OUTPUT:.*]] = torch.aten.int_repr %[[QUANT]] : !torch.vtensor<[?,64,112,112],!torch.quint8> -> !torch.vtensor<[?,64,112,112],ui8>
   // CHECK:           return %[[OUTPUT]] : !torch.vtensor<[?,64,112,112],ui8>
   return %0 : !torch.vtensor<[?,64,112,112],ui8>
+}
+
+// -----
+
+// Per-channel weight scales with one constant weight zero point: the
+// convolution stays in integers, with the weight at scale 1.0, and its int32
+// accumulator is requantized with one f32 multiplier per output channel,
+// input_scale * weight_scale[c] / output_scale, as in onnxruntime.
+// CHECK-LABEL: @test_qlinearconv_per_channel_uniform_weight_zp
+func.func @test_qlinearconv_per_channel_uniform_weight_zp(%arg0: !torch.vtensor<[1,3,8,8],si8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],si8>, %arg3: !torch.vtensor<[4,3,1,1],si8>, %arg4: !torch.vtensor<[4],f32>, %arg5: !torch.vtensor<[],f32>, %arg6: !torch.vtensor<[],si8>, %arg7: !torch.vtensor<[4],si32>) -> !torch.vtensor<[1,4,8,8],si8> attributes {torch.onnx_meta.opset_version = 10 : si64} {
+  %zp = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<4xsi8>} : () -> !torch.vtensor<[4],si8>
+  %0 = torch.operator "onnx.QLinearConv"(%arg0, %arg1, %arg2, %arg3, %arg4, %zp, %arg5, %arg6, %arg7) {torch.onnx.kernel_shape = [1 : si64, 1 : si64]} : (!torch.vtensor<[1,3,8,8],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>, !torch.vtensor<[4,3,1,1],si8>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>, !torch.vtensor<[4],si32>) -> !torch.vtensor<[1,4,8,8],si8>
+  // CHECK-DAG: %[[INPUT_ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],si8> -> !torch.int
+  // CHECK-DAG: %[[OUTPUT_ZP:.+]] = torch.aten.item %arg6 : !torch.vtensor<[],si8> -> !torch.int
+  // CHECK-DAG: %[[INPUT_SCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[OUTPUT_SCALE:.+]] = torch.aten.item %arg5 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK: %[[ONE:.+]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[ZERO:.+]] = torch.constant.int 0
+  // CHECK: %[[WEIGHT:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg3, %[[ONE]], %[[ZERO]] : !torch.vtensor<[4,3,1,1],si8>, !torch.float, !torch.int -> !torch.vtensor<[4,3,1,1],!torch.qint8>
+  // CHECK: %[[INPUT:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0, %[[INPUT_SCALE]], %[[INPUT_ZP]] : !torch.vtensor<[1,3,8,8],si8>, !torch.float, !torch.int -> !torch.vtensor<[1,3,8,8],!torch.qint8>
+  // CHECK: %[[CONV:.+]] = torch.aten.convolution %[[INPUT]], %[[WEIGHT]], %arg7, %{{.+}} -> !torch.vtensor<[1,4,8,8],!torch.qint32>
+  // CHECK: %[[ACC:.+]] = torch.aten.int_repr %[[CONV]] : !torch.vtensor<[1,4,8,8],!torch.qint32> -> !torch.vtensor<[1,4,8,8],si32>
+  // CHECK: %[[ACCF:.+]] = torch.aten.to.dtype %[[ACC]], %{{.+}} : !torch.vtensor<[1,4,8,8],si32>, !torch.int, !torch.bool, !torch.bool, !torch.none -> !torch.vtensor<[1,4,8,8],f32>
+  // CHECK: %[[SCALES_IN:.+]] = torch.aten.mul.Scalar %arg4, %[[INPUT_SCALE]] : !torch.vtensor<[4],f32>, !torch.float -> !torch.vtensor<[4],f32>
+  // CHECK: %[[SCALES_OUT:.+]] = torch.aten.div.Scalar %[[SCALES_IN]], %[[OUTPUT_SCALE]] : !torch.vtensor<[4],f32>, !torch.float -> !torch.vtensor<[4],f32>
+  // CHECK: %[[SCALES_0:.+]] = torch.aten.unsqueeze %[[SCALES_OUT]], %{{.+}} : !torch.vtensor<[4],f32>, !torch.int -> !torch.vtensor<[1,4],f32>
+  // CHECK: %[[SCALES_1:.+]] = torch.aten.unsqueeze %[[SCALES_0]], %{{.+}} : !torch.vtensor<[1,4],f32>, !torch.int -> !torch.vtensor<[1,4,1],f32>
+  // CHECK: %[[SCALES:.+]] = torch.aten.unsqueeze %[[SCALES_1]], %{{.+}} : !torch.vtensor<[1,4,1],f32>, !torch.int -> !torch.vtensor<[1,4,1,1],f32>
+  // CHECK: %[[Y:.+]] = torch.aten.mul.Tensor %[[ACCF]], %[[SCALES]] : !torch.vtensor<[1,4,8,8],f32>, !torch.vtensor<[1,4,1,1],f32> -> !torch.vtensor<[1,4,8,8],f32>
+  // CHECK: %[[STEP:.+]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[QUANT:.+]] = torch.aten.quantize_per_tensor %[[Y]], %[[STEP]], %[[OUTPUT_ZP]], %{{.+}} : !torch.vtensor<[1,4,8,8],f32>, !torch.float, !torch.int, !torch.int -> !torch.vtensor<[1,4,8,8],!torch.qint8>
+  // CHECK: %[[OUTPUT:.+]] = torch.aten.int_repr %[[QUANT]] : !torch.vtensor<[1,4,8,8],!torch.qint8> -> !torch.vtensor<[1,4,8,8],si8>
+  // CHECK: return %[[OUTPUT]]
+  return %0 : !torch.vtensor<[1,4,8,8],si8>
+}
+
+// -----
+
+// The same for uint8 operands whose weight zero point is 128 in every channel,
+// without a bias: the weight is wrapped at zero point 128.
+// CHECK-LABEL: @test_qlinearconv_per_channel_uniform_weight_zp_u8
+func.func @test_qlinearconv_per_channel_uniform_weight_zp_u8(%arg0: !torch.vtensor<[1,3,8,8],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[4,3,1,1],ui8>, %arg4: !torch.vtensor<[4],f32>, %arg5: !torch.vtensor<[],f32>, %arg6: !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,4,8,8],ui8> attributes {torch.onnx_meta.opset_version = 10 : si64} {
+  %zp = torch.operator "onnx.Constant"() {torch.onnx.value = dense<128> : tensor<4xui8>} : () -> !torch.vtensor<[4],ui8>
+  %0 = torch.operator "onnx.QLinearConv"(%arg0, %arg1, %arg2, %arg3, %arg4, %zp, %arg5, %arg6) {torch.onnx.kernel_shape = [1 : si64, 1 : si64]} : (!torch.vtensor<[1,3,8,8],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[4,3,1,1],ui8>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,4,8,8],ui8>
+  // CHECK: %[[ONE:.+]] = torch.constant.float 1.000000e+00
+  // CHECK: %[[ZP:.+]] = torch.constant.int 128
+  // CHECK: %[[WEIGHT:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg3, %[[ONE]], %[[ZP]] : !torch.vtensor<[4,3,1,1],ui8>, !torch.float, !torch.int -> !torch.vtensor<[4,3,1,1],!torch.quint8>
+  // CHECK: %[[INPUT:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0, %{{.+}}, %{{.+}} : !torch.vtensor<[1,3,8,8],ui8>, !torch.float, !torch.int -> !torch.vtensor<[1,3,8,8],!torch.quint8>
+  // CHECK: %[[NONE:.+]] = torch.constant.none
+  // CHECK: %[[CONV:.+]] = torch.aten.convolution %[[INPUT]], %[[WEIGHT]], %[[NONE]], {{.*}} -> !torch.vtensor<[1,4,8,8],!torch.qint32>
+  // CHECK: torch.aten.int_repr %[[CONV]] : !torch.vtensor<[1,4,8,8],!torch.qint32> -> !torch.vtensor<[1,4,8,8],si32>
+  // CHECK: torch.aten.quantize_per_tensor {{.*}} -> !torch.vtensor<[1,4,8,8],!torch.quint8>
+  return %0 : !torch.vtensor<[1,4,8,8],ui8>
+}
+
+// -----
+
+// Weight zero points that differ between channels keep the f32 convolution.
+// CHECK-LABEL: @test_qlinearconv_per_channel_mixed_weight_zp
+func.func @test_qlinearconv_per_channel_mixed_weight_zp(%arg0: !torch.vtensor<[1,3,8,8],si8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],si8>, %arg3: !torch.vtensor<[4,3,1,1],si8>, %arg4: !torch.vtensor<[4],f32>, %arg5: !torch.vtensor<[],f32>, %arg6: !torch.vtensor<[],si8>) -> !torch.vtensor<[1,4,8,8],si8> attributes {torch.onnx_meta.opset_version = 10 : si64} {
+  %zp = torch.operator "onnx.Constant"() {torch.onnx.value = dense<[0, 1, 0, 0]> : tensor<4xsi8>} : () -> !torch.vtensor<[4],si8>
+  %0 = torch.operator "onnx.QLinearConv"(%arg0, %arg1, %arg2, %arg3, %arg4, %zp, %arg5, %arg6) {torch.onnx.kernel_shape = [1 : si64, 1 : si64]} : (!torch.vtensor<[1,3,8,8],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>, !torch.vtensor<[4,3,1,1],si8>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>) -> !torch.vtensor<[1,4,8,8],si8>
+  // CHECK: torch.aten.convolution {{.*}} : !torch.vtensor<[1,3,8,8],f32>, !torch.vtensor<[4,3,1,1],f32>, {{.*}} -> !torch.vtensor<[1,4,8,8],f32>
+  return %0 : !torch.vtensor<[1,4,8,8],si8>
+}
+
+// -----
+
+// A 1-D convolution has no quantized lowering downstream, so it keeps the f32
+// path even with one constant weight zero point.
+// CHECK-LABEL: @test_qlinearconv_per_channel_1d
+func.func @test_qlinearconv_per_channel_1d(%arg0: !torch.vtensor<[1,3,8],si8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],si8>, %arg3: !torch.vtensor<[4,3,3],si8>, %arg4: !torch.vtensor<[4],f32>, %arg5: !torch.vtensor<[],f32>, %arg6: !torch.vtensor<[],si8>) -> !torch.vtensor<[1,4,6],si8> attributes {torch.onnx_meta.opset_version = 10 : si64} {
+  %zp = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<4xsi8>} : () -> !torch.vtensor<[4],si8>
+  %0 = torch.operator "onnx.QLinearConv"(%arg0, %arg1, %arg2, %arg3, %arg4, %zp, %arg5, %arg6) {torch.onnx.kernel_shape = [3 : si64]} : (!torch.vtensor<[1,3,8],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>, !torch.vtensor<[4,3,3],si8>, !torch.vtensor<[4],f32>, !torch.vtensor<[4],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>) -> !torch.vtensor<[1,4,6],si8>
+  // CHECK: torch.aten.convolution {{.*}} : !torch.vtensor<[1,3,8],f32>, !torch.vtensor<[4,3,3],f32>, {{.*}} -> !torch.vtensor<[1,4,6],f32>
+  return %0 : !torch.vtensor<[1,4,6],si8>
+}
+
+// -----
+
+// A per-channel weight with one output channel is a per-tensor weight.
+// CHECK-LABEL: @test_qlinearconv_per_channel_one_output_channel
+func.func @test_qlinearconv_per_channel_one_output_channel(%arg0: !torch.vtensor<[1,3,8,8],si8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],si8>, %arg3: !torch.vtensor<[1,3,1,1],si8>, %arg4: !torch.vtensor<[1],f32>, %arg5: !torch.vtensor<[],f32>, %arg6: !torch.vtensor<[],si8>) -> !torch.vtensor<[1,1,8,8],si8> attributes {torch.onnx_meta.opset_version = 10 : si64} {
+  %zp = torch.operator "onnx.Constant"() {torch.onnx.value = dense<0> : tensor<1xsi8>} : () -> !torch.vtensor<[1],si8>
+  %0 = torch.operator "onnx.QLinearConv"(%arg0, %arg1, %arg2, %arg3, %arg4, %zp, %arg5, %arg6) {torch.onnx.kernel_shape = [1 : si64, 1 : si64]} : (!torch.vtensor<[1,3,8,8],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>, !torch.vtensor<[1,3,1,1],si8>, !torch.vtensor<[1],f32>, !torch.vtensor<[1],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>) -> !torch.vtensor<[1,1,8,8],si8>
+  // CHECK-DAG: %[[WEIGHT_SCALE:.+]] = torch.aten.item %arg4 : !torch.vtensor<[1],f32> -> !torch.float
+  // CHECK: torch.aten._make_per_tensor_quantized_tensor %arg3, %[[WEIGHT_SCALE]], %{{.+}} : !torch.vtensor<[1,3,1,1],si8>, !torch.float, !torch.int -> !torch.vtensor<[1,3,1,1],!torch.qint8>
+  // CHECK-NOT: torch.aten.unsqueeze
+  // CHECK: torch.aten.convolution
+  return %0 : !torch.vtensor<[1,1,8,8],si8>
+}
+
+// -----
+
+// Asymmetric pads on a quantized input: the integer values are padded with
+// the input zero point, which represents 0.0, and quantized again; the
+// convolution itself has no padding. ONNX pads are [h0, w0, h1, w1], torch
+// pads [w0, w1, h0, h1].
+// CHECK-LABEL: @test_qlinearconv_asymmetric_pads
+func.func @test_qlinearconv_asymmetric_pads(%arg0: !torch.vtensor<[1,3,8,8],si8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],si8>, %arg3: !torch.vtensor<[4,3,3,3],si8>, %arg4: !torch.vtensor<[],f32>, %arg5: !torch.vtensor<[],si8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],si8>) -> !torch.vtensor<[1,4,4,5],si8> attributes {torch.onnx_meta.opset_version = 10 : si64} {
+  %0 = torch.operator "onnx.QLinearConv"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) {torch.onnx.kernel_shape = [3 : si64, 3 : si64], torch.onnx.pads = [0 : si64, 1 : si64, 2 : si64, 3 : si64], torch.onnx.strides = [2 : si64, 2 : si64]} : (!torch.vtensor<[1,3,8,8],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>, !torch.vtensor<[4,3,3,3],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>) -> !torch.vtensor<[1,4,4,5],si8>
+  // CHECK-DAG: %[[INPUT_ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],si8> -> !torch.int
+  // CHECK-DAG: %[[INPUT_SCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK: %[[H0:.+]] = torch.constant.int 0
+  // CHECK: %[[W0:.+]] = torch.constant.int 1
+  // CHECK: %[[H1:.+]] = torch.constant.int 2
+  // CHECK: %[[W1:.+]] = torch.constant.int 3
+  // CHECK: %[[ZERO:.+]] = torch.constant.int 0
+  // CHECK: %[[NO_PADDING:.+]] = torch.prim.ListConstruct %[[ZERO]], %[[ZERO]] : (!torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[PADS:.+]] = torch.prim.ListConstruct %[[W0]], %[[W1]], %[[H0]], %[[H1]] : (!torch.int, !torch.int, !torch.int, !torch.int) -> !torch.list<int>
+  // CHECK: %[[PADDED:.+]] = torch.aten.constant_pad_nd %arg0, %[[PADS]], %[[INPUT_ZP]] : !torch.vtensor<[1,3,8,8],si8>, !torch.list<int>, !torch.int -> !torch.vtensor<[1,3,10,12],si8>
+  // CHECK: %[[INPUT:.+]] = torch.aten._make_per_tensor_quantized_tensor %[[PADDED]], %[[INPUT_SCALE]], %[[INPUT_ZP]] : !torch.vtensor<[1,3,10,12],si8>, !torch.float, !torch.int -> !torch.vtensor<[1,3,10,12],!torch.qint8>
+  // CHECK: torch.aten.convolution %[[INPUT]], %{{.+}}, %{{.+}}, %{{.+}}, %[[NO_PADDING]], {{.*}} -> !torch.vtensor<[1,4,4,5],!torch.qint32>
+  return %0 : !torch.vtensor<[1,4,4,5],si8>
+}
+
+// -----
+
+// The same through auto_pad, for a uint8 input whose zero point does not fit
+// in int8. The pads of SAME_UPPER are computed in the IR, so the padded shape
+// is only known after folding.
+// CHECK-LABEL: @test_qlinearconv_auto_pad_u8
+func.func @test_qlinearconv_auto_pad_u8(%arg0: !torch.vtensor<[1,3,9,9],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[4,3,3,3],ui8>, %arg4: !torch.vtensor<[],f32>, %arg5: !torch.vtensor<[],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,4,5,5],ui8> attributes {torch.onnx_meta.opset_version = 10 : si64} {
+  %0 = torch.operator "onnx.QLinearConv"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) {torch.onnx.auto_pad = "SAME_UPPER", torch.onnx.kernel_shape = [3 : si64, 3 : si64], torch.onnx.strides = [2 : si64, 2 : si64]} : (!torch.vtensor<[1,3,9,9],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[4,3,3,3],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,4,5,5],ui8>
+  // CHECK-DAG: %[[INPUT_ZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],ui8> -> !torch.int
+  // CHECK: %[[PADDED:.+]] = torch.aten.constant_pad_nd %arg0, %{{.+}}, %[[INPUT_ZP]] : !torch.vtensor<[1,3,9,9],ui8>, !torch.list<int>, !torch.int -> !torch.vtensor<[1,3,?,?],ui8>
+  // CHECK: %[[INPUT:.+]] = torch.aten._make_per_tensor_quantized_tensor %[[PADDED]], %{{.+}}, %[[INPUT_ZP]] : !torch.vtensor<[1,3,?,?],ui8>, !torch.float, !torch.int -> !torch.vtensor<[1,3,?,?],!torch.quint8>
+  // CHECK: torch.aten.convolution %[[INPUT]], {{.*}} -> !torch.vtensor<[1,4,5,5],!torch.qint32>
+  return %0 : !torch.vtensor<[1,4,5,5],ui8>
 }
 
 // -----
@@ -4077,6 +4208,64 @@ func.func @test_qlinear_sigmoid(%arg0: !torch.vtensor<[?,?],ui8>, %arg1: !torch.
   // CHECK: %[[OUT:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[SIGMOID]], %[[YSCALE]], %[[YZP]], %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[?,?],f32>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[?,?],ui8>
   // CHECK: return %[[OUT]]
   return %0 : !torch.vtensor<[?,?],ui8>
+}
+
+// -----
+
+// CHECK-LABEL: @test_qlinear_softmax(
+func.func @test_qlinear_softmax(%arg0: !torch.vtensor<[3,5,7],si8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],si8>, %arg3: !torch.vtensor<[],f32>, %arg4: !torch.vtensor<[],si8>) -> !torch.vtensor<[3,5,7],si8> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 21 : si64} {
+  %0 = torch.operator "onnx.QLinearSoftmax"(%arg0, %arg1, %arg2, %arg3, %arg4) {torch.onnx.axis = -1 : si64, torch.onnx.opset = 21 : si64} : (!torch.vtensor<[3,5,7],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>, !torch.vtensor<[],f32>, !torch.vtensor<[],si8>) -> !torch.vtensor<[3,5,7],si8>
+  // CHECK-DAG: %[[XSCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[XZP:.+]] = torch.aten.item %arg2 : !torch.vtensor<[],si8> -> !torch.int
+  // CHECK-DAG: %[[YSCALE:.+]] = torch.aten.item %arg3 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[YZP:.+]] = torch.aten.item %arg4 : !torch.vtensor<[],si8> -> !torch.int
+  // CHECK: %[[X_F32:.+]] = torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[XSCALE]], %[[XZP]], %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[3,5,7],si8>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int, !torch.none -> !torch.vtensor<[3,5,7],f32>
+  // CHECK: %[[AXIS:.+]] = torch.constant.int 2
+  // CHECK: %[[NONE:.+]] = torch.constant.none
+  // CHECK: %[[SOFTMAX:.+]] = torch.aten.softmax.int %[[X_F32]], %[[AXIS]], %[[NONE]] : !torch.vtensor<[3,5,7],f32>, !torch.int, !torch.none -> !torch.vtensor<[3,5,7],f32>
+  // CHECK: %[[OUT:.+]] = torch.quantized_decomposed.quantize_per_tensor %[[SOFTMAX]], %[[YSCALE]], %[[YZP]], %{{.+}}, %{{.+}}, %{{.+}} : !torch.vtensor<[3,5,7],f32>, !torch.float, !torch.int, !torch.int, !torch.int, !torch.int -> !torch.vtensor<[3,5,7],si8>
+  // CHECK: return %[[OUT]]
+  return %0 : !torch.vtensor<[3,5,7],si8>
+}
+
+// -----
+
+// Before opset 13 the last axis is accepted: a Softmax over every dimension
+// from it on is the softmax along it.
+// CHECK-LABEL: @test_qlinear_softmax_opset11_last_axis(
+func.func @test_qlinear_softmax_opset11_last_axis(%arg0: !torch.vtensor<[3,5,7],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[],f32>, %arg4: !torch.vtensor<[],ui8>) -> !torch.vtensor<[3,5,7],ui8> attributes {torch.onnx_meta.opset_version = 11 : si64} {
+  %0 = torch.operator "onnx.QLinearSoftmax"(%arg0, %arg1, %arg2, %arg3, %arg4) {torch.onnx.axis = 2 : si64, torch.onnx.opset = 11 : si64} : (!torch.vtensor<[3,5,7],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[3,5,7],ui8>
+  // CHECK: %[[AXIS:.+]] = torch.constant.int 2{{$}}
+  // CHECK: torch.aten.softmax.int %{{.+}}, %[[AXIS]], %{{.+}} : !torch.vtensor<[3,5,7],f32>, !torch.int, !torch.none -> !torch.vtensor<[3,5,7],f32>
+  // CHECK: torch.quantized_decomposed.quantize_per_tensor {{.*}} -> !torch.vtensor<[3,5,7],ui8>
+  return %0 : !torch.vtensor<[3,5,7],ui8>
+}
+
+// -----
+
+// Without an axis attribute the softmax is along the last dimension, for
+// every opset, as in onnxruntime.
+// CHECK-LABEL: @test_qlinear_softmax_opset11_default_axis(
+func.func @test_qlinear_softmax_opset11_default_axis(%arg0: !torch.vtensor<[3,5,7],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[],f32>, %arg4: !torch.vtensor<[],ui8>) -> !torch.vtensor<[3,5,7],ui8> attributes {torch.onnx_meta.opset_version = 11 : si64} {
+  %0 = torch.operator "onnx.QLinearSoftmax"(%arg0, %arg1, %arg2, %arg3, %arg4) {torch.onnx.opset = 11 : si64} : (!torch.vtensor<[3,5,7],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[3,5,7],ui8>
+  // CHECK: %[[AXIS:.+]] = torch.constant.int 2{{$}}
+  // CHECK: torch.aten.softmax.int %{{.+}}, %[[AXIS]], %{{.+}} : !torch.vtensor<[3,5,7],f32>, !torch.int, !torch.none -> !torch.vtensor<[3,5,7],f32>
+  return %0 : !torch.vtensor<[3,5,7],ui8>
+}
+
+// -----
+
+// Without x_zero_point the input is dequantized with zero point 0; softmax does
+// not depend on it.
+// CHECK-LABEL: @test_qlinear_softmax_no_x_zero_point(
+func.func @test_qlinear_softmax_no_x_zero_point(%arg0: !torch.vtensor<[3,5,7],ui8>, %arg1: !torch.vtensor<[],f32>, %arg3: !torch.vtensor<[],f32>, %arg4: !torch.vtensor<[],ui8>) -> !torch.vtensor<[3,5,7],ui8> attributes {torch.onnx_meta.opset_version = 13 : si64} {
+  %none = torch.constant.none
+  %0 = torch.operator "onnx.QLinearSoftmax"(%arg0, %arg1, %none, %arg3, %arg4) {torch.onnx.axis = -1 : si64, torch.onnx.opset = 13 : si64} : (!torch.vtensor<[3,5,7],ui8>, !torch.vtensor<[],f32>, !torch.none, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[3,5,7],ui8>
+  // CHECK-DAG: %[[XSCALE:.+]] = torch.aten.item %arg1 : !torch.vtensor<[],f32> -> !torch.float
+  // CHECK-DAG: %[[XZP:.+]] = torch.constant.int 0
+  // CHECK: torch.quantized_decomposed.dequantize_per_tensor %arg0, %[[XSCALE]], %[[XZP]], {{.*}} -> !torch.vtensor<[3,5,7],f32>
+  // CHECK: torch.aten.softmax.int
+  return %0 : !torch.vtensor<[3,5,7],ui8>
 }
 
 // -----
