@@ -2218,6 +2218,96 @@ void mlir::torch::onnx_c::populateComMicrosoftDomain(
         return success();
       });
   patterns.onOp(
+      "QLinearSoftmax", 1,
+      [](OpBinder binder, ConversionPatternRewriter &rewriter) {
+        // Y = quantize(softmax(dequantize(X))) along `axis`. `opset` is the
+        // opset of the Softmax the operator stands for: before opset 13 a
+        // Softmax normalizes over every dimension from `axis` on, which is the
+        // same thing only when `axis` is the last dimension.
+        Location loc = binder.getLoc();
+        Torch::ValueTensorType resultType;
+        llvm::SmallVector<Value> operands;
+        int64_t axis, opset;
+        if (binder.tensorOperandsList(operands) ||
+            binder.tensorResultType(resultType) ||
+            binder.s64IntegerAttr(axis, "axis", -1))
+          return failure();
+        if (binder.optionalS64IntegerAttr(opset, "opset"))
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "Expected the opset attribute");
+        if (operands.size() != 5)
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "Expected 5 input operands");
+
+        auto xTy = cast<Torch::ValueTensorType>(operands[0].getType());
+        if (!xTy.hasSizes())
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "Expected input to have sizes");
+        int64_t rank = xTy.getSizes().size();
+        if (axis < 0)
+          axis += rank;
+        if (axis < 0 || axis >= rank)
+          return rewriter.notifyMatchFailure(binder.op,
+                                             "Expected axis in [-rank, rank)");
+        if (opset < 13 && axis != rank - 1)
+          return rewriter.notifyMatchFailure(
+              binder.op, "Unimplemented: Softmax before opset 13 over more "
+                         "than the last dimension");
+
+        Value x, xScale, xZp, yScale, yZp;
+
+        // x_zero_point is optional and defaults to 0, as in onnxruntime (the
+        // result would not depend on it: softmax does not change when a
+        // constant is added to its input).
+        if (isa<Torch::NoneType>(operands[2].getType())) {
+          auto xScaleTy = cast<Torch::ValueTensorType>(operands[1].getType());
+          if (!xScaleTy.hasSizes() ||
+              !llvm::all_of(xScaleTy.getSizes(),
+                            [](int64_t size) { return size == 1; }))
+            return rewriter.notifyMatchFailure(binder.op,
+                                               "Expected a per-tensor x_scale");
+          xScale = Torch::AtenItemOp::create(
+              rewriter, loc, rewriter.getType<Torch::FloatType>(), operands[1]);
+          xZp = Torch::ConstantIntOp::create(rewriter, loc, 0);
+        } else if (failed(extractPerTensorQuantizationArguments(
+                       rewriter, loc, /*scale=*/operands[1],
+                       /*zero_point=*/operands[2], xScale, xZp))) {
+          return rewriter.notifyMatchFailure(
+              binder.op, "Incompatible arguments for per-tensor quantization");
+        }
+
+        if (failed(extractPerTensorQuantizationArguments(
+                rewriter, loc, /*scale=*/operands[3],
+                /*zero_point=*/operands[4], yScale, yZp)))
+          return rewriter.notifyMatchFailure(
+              binder.op, "Incompatible arguments for per-tensor quantization");
+
+        if (failed(createDequantizeTensor(rewriter, loc, /*input=*/operands[0],
+                                          /*scale=*/xScale, /*zero_point=*/xZp,
+                                          /*output=*/x)))
+          return rewriter.notifyMatchFailure(
+              binder.op, "Failed to dequantize the input tensor `x` because of "
+                         "missing sizes");
+
+        // Computing the Softmax result.
+        auto yTy = rewriter.getType<Torch::ValueTensorType>(
+            resultType.getOptionalSizes(), rewriter.getF32Type());
+        Value constAxis = Torch::ConstantIntOp::create(
+            rewriter, loc, rewriter.getI64IntegerAttr(axis));
+        Value none = Torch::ConstantNoneOp::create(rewriter, loc);
+        Value y = Torch::AtenSoftmaxIntOp::create(rewriter, loc, yTy, x,
+                                                  constAxis, /*dtype=*/none);
+
+        // Quantizing the result of Softmax op.
+        Value quantizedY;
+        if (failed(createQuantizeTensor(rewriter, loc, y, yScale, yZp,
+                                        resultType, quantizedY)))
+          return rewriter.notifyMatchFailure(
+              binder.op, "Failed to quantize the Softmax result tensor");
+        rewriter.replaceOp(binder.op, quantizedY);
+        return success();
+      });
+  patterns.onOp(
       "QLinearAveragePool", 1,
       [](OpBinder binder, ConversionPatternRewriter &rewriter) {
         Location loc = binder.getLoc();
