@@ -713,6 +713,34 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
               binder.op, "input `a` and output not supported for non "
                          "per-tensor quantization");
 
+        // onnx.MatMul takes a 1-D operand as a matrix, a row for `a` and a
+        // column for `b`, and drops that dimension from the result. The
+        // aten.matmul lowering does not do this next to a batched operand, so
+        // the vector becomes a matrix here and the product is squeezed below.
+        auto rankOf = [](Value v) -> int64_t {
+          auto ty = cast<Torch::ValueTensorType>(v.getType());
+          return ty.hasSizes() ? ty.getSizes().size() : -1;
+        };
+        auto unsqueeze = [&](Value v, int64_t dim) -> Value {
+          auto ty = cast<Torch::ValueTensorType>(v.getType());
+          SmallVector<int64_t> sizes(ty.getSizes());
+          sizes.insert(sizes.begin() + dim, 1);
+          return Torch::AtenUnsqueezeOp::create(
+              rewriter, loc, ty.getWithSizesAndDtype(sizes, ty.getDtype()), v,
+              Torch::ConstantIntOp::create(rewriter, loc, dim));
+        };
+        std::optional<int64_t> squeezeDim;
+        if (resultType.hasSizes()) {
+          int64_t resultRank = resultType.getSizes().size();
+          if (rankOf(a) == 1 && rankOf(b) > 2) {
+            a = unsqueeze(a, 0);
+            squeezeDim = resultRank - 1;
+          } else if (rankOf(b) == 1 && rankOf(a) > 2 && check(bScale)) {
+            b = unsqueeze(b, 1);
+            squeezeDim = resultRank;
+          }
+        }
+
         Value emptyList = Torch::PrimListConstructOp::create(
             rewriter, binder.getLoc(),
             rewriter.getType<Torch::ListType>(
@@ -849,12 +877,26 @@ void mlir::torch::onnx_c::populateDefaultDomainQtoZ(
 
         auto cTy = rewriter.getType<Torch::ValueTensorType>(
             resultType.getOptionalSizes(), cDtype);
+        if (squeezeDim) {
+          SmallVector<int64_t> sizes(resultType.getSizes());
+          sizes.insert(sizes.begin() + *squeezeDim, 1);
+          cTy = rewriter.getType<Torch::ValueTensorType>(sizes, cDtype);
+        }
 
         Value c;
-        if (cTy.getSizes().size() == 2) {
+        if (rankOf(a) == 2 && rankOf(b) == 2) {
           c = Torch::AtenMmOp::create(rewriter, binder.getLoc(), cTy, a, b);
         } else {
-          c = Torch::AtenBmmOp::create(rewriter, binder.getLoc(), cTy, a, b);
+          // aten.bmm takes two rank-3 operands only; aten.matmul takes any
+          // ranks and broadcasts the batch dimensions, as onnx.MatMul does.
+          c = Torch::AtenMatmulOp::create(rewriter, binder.getLoc(), cTy, a, b);
+        }
+        if (squeezeDim) {
+          cTy = rewriter.getType<Torch::ValueTensorType>(
+              resultType.getOptionalSizes(), cDtype);
+          c = Torch::AtenSqueezeDimOp::create(
+              rewriter, loc, cTy, c,
+              Torch::ConstantIntOp::create(rewriter, loc, *squeezeDim));
         }
 
         if (!isPerColumnQuantization) {
