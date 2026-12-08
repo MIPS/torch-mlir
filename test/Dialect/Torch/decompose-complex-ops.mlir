@@ -314,6 +314,22 @@ func.func @matmul_decompose_3d_static(%arg0: !torch.vtensor<[4,?,?],f32>, %arg1:
 }
 
 // -----
+// A quantized rank-3 aten.matmul becomes aten.bmm on the quantized operands, so
+// the aten.bmm lowering finds their zero points.
+// CHECK-LABEL:   func.func @matmul_decompose_3d_quantized(
+// CHECK:           %[[LHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0
+// CHECK:           %[[RHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg1
+// CHECK:           torch.aten.bmm %[[LHS]], %[[RHS]] : !torch.vtensor<[2,3,4],!torch.qint8>, !torch.vtensor<[2,4,5],!torch.qint8> -> !torch.vtensor<[2,3,5],si32>
+func.func @matmul_decompose_3d_quantized(%arg0: !torch.vtensor<[2,3,4],si8>, %arg1: !torch.vtensor<[2,4,5],si8>) -> !torch.vtensor<[2,3,5],si32> {
+  %float5.000000e-01 = torch.constant.float 5.000000e-01
+  %int3 = torch.constant.int 3
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %float5.000000e-01, %int3 : !torch.vtensor<[2,3,4],si8>, !torch.float, !torch.int -> !torch.vtensor<[2,3,4],!torch.qint8>
+  %1 = torch.aten._make_per_tensor_quantized_tensor %arg1, %float5.000000e-01, %int3 : !torch.vtensor<[2,4,5],si8>, !torch.float, !torch.int -> !torch.vtensor<[2,4,5],!torch.qint8>
+  %2 = torch.aten.matmul %0, %1 : !torch.vtensor<[2,3,4],!torch.qint8>, !torch.vtensor<[2,4,5],!torch.qint8> -> !torch.vtensor<[2,3,5],si32>
+  return %2 : !torch.vtensor<[2,3,5],si32>
+}
+
+// -----
 // CHECK-LABEL:   func.func @matmul_no_decompose_3d_broadcast(
 // CHECK:           torch.aten.matmul %arg0, %arg1 : !torch.vtensor<[4,?,?],f32>, !torch.vtensor<[1,?,?],f32> -> !torch.tensor
 func.func @matmul_no_decompose_3d_broadcast(%arg0: !torch.vtensor<[4,?,?],f32>, %arg1: !torch.vtensor<[1,?,?],f32>) -> !torch.tensor {

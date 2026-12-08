@@ -50,6 +50,12 @@ static void signShift(PatternRewriter &rewriter, Location loc, Value &arg,
       });
 }
 
+// Whether a !torch.vtensor has a quantized dtype.
+static bool isQuantizedTensor(Value value) {
+  return isa_and_present<QInt8Type, QInt16Type, QUInt8Type, QInt32Type>(
+      cast<BaseTensorType>(value.getType()).getOptionalDtype());
+}
+
 static Value transposeValue(Location loc, Value value, ArrayRef<int64_t> perms,
                             PatternRewriter &rewriter) {
   auto valueTy = cast<RankedTensorType>(value.getType());
@@ -759,6 +765,31 @@ public:
           op, "expected both operands to aten.bmm to be rank 3");
     }
 
+    // getZeroPoint finds a zero point only on the op that makes the quantized
+    // tensor, not on a block argument or through another op.
+    Value lhsZeroPoint, rhsZeroPoint;
+    getZeroPoint(op.getSelf(), lhsZeroPoint);
+    getZeroPoint(op.getMat2(), rhsZeroPoint);
+    if ((isQuantizedTensor(op.getSelf()) && !lhsZeroPoint) ||
+        (isQuantizedTensor(op.getMat2()) && !rhsZeroPoint)) {
+      return rewriter.notifyMatchFailure(
+          op, "unsupported: quantized aten.bmm operand without a known zero "
+              "point");
+    }
+    if (static_cast<bool>(lhsZeroPoint) != static_cast<bool>(rhsZeroPoint)) {
+      return rewriter.notifyMatchFailure(
+          op, "unsupported: aten.bmm with mixed quantization");
+    }
+    if (lhsZeroPoint && (!isa<Torch::IntType>(lhsZeroPoint.getType()) ||
+                         !isa<Torch::IntType>(rhsZeroPoint.getType()))) {
+      return rewriter.notifyMatchFailure(
+          op, "unsupported: aten.bmm with per-channel quantization");
+    }
+    if (lhsZeroPoint && lhsElementType != rhsElementType) {
+      return rewriter.notifyMatchFailure(
+          op, "unsupported: quantized aten.bmm with mixed integer widths");
+    }
+
     // Convert the inputs element type equivalent to the result' element type.
     if (lhsElementType != rhsElementType) {
       if (lhsElementType != resultElementType) {
@@ -793,10 +824,38 @@ public:
     Value initTensor0 = createZeroInitTensor(
         rewriter, loc, ValueRange{lhsDim0, lhsDim1, rhsDim2}, accumulatorDType);
 
-    Value bmm =
-        linalg::BatchMatmulOp::create(rewriter, loc, initTensor0.getType(),
-                                      ValueRange{lhs, rhs}, initTensor0)
-            .getResult(0);
+    Value bmm;
+    if (lhsZeroPoint) {
+      auto toI32 = [&](Value zeroPoint) -> Value {
+        zeroPoint = typeConverter->materializeTargetConversion(
+            rewriter, loc, getTypeConverter()->convertType(zeroPoint.getType()),
+            zeroPoint);
+        return arith::TruncIOp::create(rewriter, loc, rewriter.getI32Type(),
+                                       zeroPoint);
+      };
+      lhsZeroPoint = toI32(lhsZeroPoint);
+      rhsZeroPoint = toI32(rhsZeroPoint);
+
+      // change uint8 quantization -> int8 quantization
+      int64_t numBits = cast<mlir::IntegerType>(lhsElementType).getWidth();
+      signShift(rewriter, loc, lhs, lhsZeroPoint,
+                torch_to_linalg::isUnsignedTorchType(
+                    cast<ValueTensorType>(op.getSelf().getType())),
+                numBits);
+      signShift(rewriter, loc, rhs, rhsZeroPoint,
+                torch_to_linalg::isUnsignedTorchType(
+                    cast<ValueTensorType>(op.getMat2().getType())),
+                numBits);
+
+      bmm = linalg::QuantizedBatchMatmulOp::create(
+                rewriter, loc, initTensor0.getType(),
+                ValueRange{lhs, rhs, lhsZeroPoint, rhsZeroPoint}, initTensor0)
+                .getResult(0);
+    } else {
+      bmm = linalg::BatchMatmulOp::create(rewriter, loc, initTensor0.getType(),
+                                          ValueRange{lhs, rhs}, initTensor0)
+                .getResult(0);
+    }
 
     if (accumulatorDType != resultElementType) {
       bmm = torch_to_linalg::convertTensorToElementType(rewriter, loc, bmm,

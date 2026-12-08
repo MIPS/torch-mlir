@@ -179,6 +179,76 @@ func.func @torch.aten.bmm$mixed_si4_f16(%arg0: !torch.vtensor<[1,4,8],si4>, %arg
 
 // -----
 
+// Quantized operands keep their zero points; the unsigned one and its zero
+// point are shifted by -128 to signed.
+// CHECK-LABEL: func.func @torch.aten.bmm$quantized
+// CHECK:      %[[ZP3:.+]] = arith.constant 3 : i64
+// CHECK:      %[[LZP:.+]] = arith.trunci %[[ZP3]] : i64 to i32
+// CHECK:      %[[ZPM2:.+]] = arith.constant -2 : i64
+// CHECK:      %[[RZP:.+]] = arith.trunci %[[ZPM2]] : i64 to i32
+// CHECK:      %[[MIN:.+]] = arith.constant -128 : i32
+// CHECK:      %[[LZPS:.+]] = arith.addi %[[LZP]], %[[MIN]] : i32
+// CHECK:      %[[LHS:.+]] = linalg.generic
+// CHECK:      linalg.quantized_batch_matmul ins(%[[LHS]], %{{.+}}, %[[LZPS]], %[[RZP]] : tensor<2x8x16xi8>, tensor<2x16x8xi8>, i32, i32) outs(%{{.+}} : tensor<2x8x8xi32>) -> tensor<2x8x8xi32>
+func.func @torch.aten.bmm$quantized(%arg0: !torch.vtensor<[2,8,16],ui8>, %arg1: !torch.vtensor<[2,16,8],si8>) -> !torch.vtensor<[2,8,8],si32> {
+  %float5.000000e-01 = torch.constant.float 5.000000e-01
+  %int3 = torch.constant.int 3
+  %int-2 = torch.constant.int -2
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %float5.000000e-01, %int3 : !torch.vtensor<[2,8,16],ui8>, !torch.float, !torch.int -> !torch.vtensor<[2,8,16],!torch.quint8>
+  %1 = torch.aten._make_per_tensor_quantized_tensor %arg1, %float5.000000e-01, %int-2 : !torch.vtensor<[2,16,8],si8>, !torch.float, !torch.int -> !torch.vtensor<[2,16,8],!torch.qint8>
+  %2 = torch.aten.bmm %0, %1 : !torch.vtensor<[2,8,16],!torch.quint8>, !torch.vtensor<[2,16,8],!torch.qint8> -> !torch.vtensor<[2,8,8],si32>
+  return %2 : !torch.vtensor<[2,8,8],si32>
+}
+
+// -----
+
+// A quantized aten.bmm needs both operands quantized per tensor, with one
+// integer width.
+func.func @torch.aten.bmm$quantized_mixed(%arg0: !torch.vtensor<[2,8,16],si8>, %arg1: !torch.vtensor<[2,16,8],si8>) -> !torch.vtensor<[2,8,8],si32> {
+  %float5.000000e-01 = torch.constant.float 5.000000e-01
+  %int3 = torch.constant.int 3
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %float5.000000e-01, %int3 : !torch.vtensor<[2,8,16],si8>, !torch.float, !torch.int -> !torch.vtensor<[2,8,16],!torch.qint8>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.bmm'}}
+  %1 = torch.aten.bmm %0, %arg1 : !torch.vtensor<[2,8,16],!torch.qint8>, !torch.vtensor<[2,16,8],si8> -> !torch.vtensor<[2,8,8],si32>
+  return %1 : !torch.vtensor<[2,8,8],si32>
+}
+
+// -----
+
+func.func @torch.aten.bmm$quantized_per_channel(%arg0: !torch.vtensor<[2,8,16],si8>, %arg1: !torch.vtensor<[2,16,8],si8>, %arg2: !torch.vtensor<[8],f32>, %arg3: !torch.vtensor<[8],si8>) -> !torch.vtensor<[2,8,8],si32> {
+  %float5.000000e-01 = torch.constant.float 5.000000e-01
+  %int3 = torch.constant.int 3
+  %int2 = torch.constant.int 2
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %float5.000000e-01, %int3 : !torch.vtensor<[2,8,16],si8>, !torch.float, !torch.int -> !torch.vtensor<[2,8,16],!torch.qint8>
+  %1 = torch.aten._make_per_channel_quantized_tensor %arg1, %arg2, %arg3, %int2 : !torch.vtensor<[2,16,8],si8>, !torch.vtensor<[8],f32>, !torch.vtensor<[8],si8>, !torch.int -> !torch.vtensor<[2,16,8],!torch.qint8>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.bmm'}}
+  %2 = torch.aten.bmm %0, %1 : !torch.vtensor<[2,8,16],!torch.qint8>, !torch.vtensor<[2,16,8],!torch.qint8> -> !torch.vtensor<[2,8,8],si32>
+  return %2 : !torch.vtensor<[2,8,8],si32>
+}
+
+// -----
+
+func.func @torch.aten.bmm$quantized_mixed_widths(%arg0: !torch.vtensor<[2,8,16],si8>, %arg1: !torch.vtensor<[2,16,8],si32>) -> !torch.vtensor<[2,8,8],si32> {
+  %float5.000000e-01 = torch.constant.float 5.000000e-01
+  %int3 = torch.constant.int 3
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %float5.000000e-01, %int3 : !torch.vtensor<[2,8,16],si8>, !torch.float, !torch.int -> !torch.vtensor<[2,8,16],!torch.qint8>
+  %1 = torch.aten._make_per_tensor_quantized_tensor %arg1, %float5.000000e-01, %int3 : !torch.vtensor<[2,16,8],si32>, !torch.float, !torch.int -> !torch.vtensor<[2,16,8],!torch.qint32>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.bmm'}}
+  %2 = torch.aten.bmm %0, %1 : !torch.vtensor<[2,8,16],!torch.qint8>, !torch.vtensor<[2,16,8],!torch.qint32> -> !torch.vtensor<[2,8,8],si32>
+  return %2 : !torch.vtensor<[2,8,8],si32>
+}
+
+// -----
+
+// A quantized operand whose zero point is not known, here a function argument.
+func.func @torch.aten.bmm$quantized_unknown_zero_point(%arg0: !torch.vtensor<[2,8,16],!torch.qint8>, %arg1: !torch.vtensor<[2,16,8],!torch.qint8>) -> !torch.vtensor<[2,8,8],si32> {
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.bmm'}}
+  %0 = torch.aten.bmm %arg0, %arg1 : !torch.vtensor<[2,8,16],!torch.qint8>, !torch.vtensor<[2,16,8],!torch.qint8> -> !torch.vtensor<[2,8,8],si32>
+  return %0 : !torch.vtensor<[2,8,8],si32>
+}
+
+// -----
+
 // CHECK-LABEL: func.func @torch.aten.mm$basic_strict(
 // CHECK-NOT: assert
 func.func @torch.aten.mm$basic_strict(%arg0: !torch.vtensor<[?,?],f32>, %arg1: !torch.vtensor<[?,?],f32>) -> !torch.vtensor<[?,2],f32>
