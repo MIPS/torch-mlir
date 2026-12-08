@@ -139,9 +139,13 @@ func.func @torch.aten.matmul$2d_bf16(%arg0: !torch.vtensor<[8,16],bf16>, %arg1: 
 
 // -----
 
+// Dynamic batch dimensions can be 1 at run time, so both operands are
+// broadcast first.
 // CHECK-LABEL: func.func @torch.aten.matmul$generic_f16
+// CHECK:      %[[LHS:.+]] = linalg.generic {{.*}} outs(%{{.*}} : tensor<?x?x8x16xf16>)
+// CHECK:      %[[RHS:.+]] = linalg.generic {{.*}} outs(%{{.*}} : tensor<?x?x16x8xf16>)
 // CHECK:      linalg.generic
-// CHECK-SAME: ins(%{{.*}}, %{{.*}} : tensor<?x?x8x16xf16>, tensor<?x?x16x8xf16>)
+// CHECK-SAME: ins(%[[LHS]], %[[RHS]] : tensor<?x?x8x16xf16>, tensor<?x?x16x8xf16>)
 // CHECK-SAME: outs(%{{.*}} : tensor<?x?x8x8xf32>)
 // CHECK:      ^bb0(%[[A:.+]]: f16, %[[B:.+]]: f16, %[[C:.+]]: f32):
 // CHECK:        %[[EA:.+]] = arith.extf %[[A]] : f16 to f32
@@ -153,6 +157,66 @@ func.func @torch.aten.matmul$2d_bf16(%arg0: !torch.vtensor<[8,16],bf16>, %arg1: 
 func.func @torch.aten.matmul$generic_f16(%arg0: !torch.vtensor<[?,?,8,16],f16>, %arg1: !torch.vtensor<[?,?,16,8],f16>) -> !torch.vtensor<[?,?,8,8],f16> {
   %0 = torch.aten.matmul %arg0, %arg1 : !torch.vtensor<[?,?,8,16],f16>, !torch.vtensor<[?,?,16,8],f16> -> !torch.vtensor<[?,?,8,8],f16>
   return %0 : !torch.vtensor<[?,?,8,8],f16>
+}
+
+// -----
+
+// More than one dynamic batch dimension lowers to a floating-point generic
+// only; a quantized aten.matmul is rejected.
+func.func @torch.aten.matmul$quantized_dynamic_batches(%arg0: !torch.vtensor<[?,?,3,4],si8>, %arg1: !torch.vtensor<[?,?,4,5],si8>) -> !torch.vtensor<[?,?,3,5],si32> {
+  %float5.000000e-01 = torch.constant.float 5.000000e-01
+  %int3 = torch.constant.int 3
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %float5.000000e-01, %int3 : !torch.vtensor<[?,?,3,4],si8>, !torch.float, !torch.int -> !torch.vtensor<[?,?,3,4],!torch.qint8>
+  %1 = torch.aten._make_per_tensor_quantized_tensor %arg1, %float5.000000e-01, %int3 : !torch.vtensor<[?,?,4,5],si8>, !torch.float, !torch.int -> !torch.vtensor<[?,?,4,5],!torch.qint8>
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.matmul'}}
+  %2 = torch.aten.matmul %0, %1 : !torch.vtensor<[?,?,3,4],!torch.qint8>, !torch.vtensor<[?,?,4,5],!torch.qint8> -> !torch.vtensor<[?,?,3,5],si32>
+  return %2 : !torch.vtensor<[?,?,3,5],si32>
+}
+
+// -----
+
+// The batch dimensions of a quantized aten.matmul are broadcast, then collapsed
+// into one for linalg.quantized_batch_matmul.
+// CHECK-LABEL: func.func @torch.aten.matmul$quantized_broadcast
+// CHECK:      %[[LHS:.+]] = tensor.collapse_shape {{.+}} : tensor<3x2x3x4xi8> into tensor<6x3x4xi8>
+// CHECK:      %[[RHS:.+]] = tensor.collapse_shape {{.+}} : tensor<3x2x4x5xi8> into tensor<6x4x5xi8>
+// CHECK:      linalg.quantized_batch_matmul ins(%[[LHS]], %[[RHS]], %{{.+}}, %{{.+}} : tensor<6x3x4xi8>, tensor<6x4x5xi8>, i32, i32) outs(%{{.+}} : tensor<6x3x5xi32>)
+func.func @torch.aten.matmul$quantized_broadcast(%arg0: !torch.vtensor<[1,2,3,4],si8>, %arg1: !torch.vtensor<[3,2,4,5],si8>) -> !torch.vtensor<[3,2,3,5],si32> {
+  %float5.000000e-01 = torch.constant.float 5.000000e-01
+  %int3 = torch.constant.int 3
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %float5.000000e-01, %int3 : !torch.vtensor<[1,2,3,4],si8>, !torch.float, !torch.int -> !torch.vtensor<[1,2,3,4],!torch.qint8>
+  %1 = torch.aten._make_per_tensor_quantized_tensor %arg1, %float5.000000e-01, %int3 : !torch.vtensor<[3,2,4,5],si8>, !torch.float, !torch.int -> !torch.vtensor<[3,2,4,5],!torch.qint8>
+  %2 = torch.aten.matmul %0, %1 : !torch.vtensor<[1,2,3,4],!torch.qint8>, !torch.vtensor<[3,2,4,5],!torch.qint8> -> !torch.vtensor<[3,2,3,5],si32>
+  return %2 : !torch.vtensor<[3,2,3,5],si32>
+}
+
+// -----
+
+// A dynamic batch dimension can be 1 at run time: both operands are broadcast to
+// the larger batch before linalg.quantized_batch_matmul.
+// CHECK-LABEL: func.func @torch.aten.matmul$quantized_dynamic_batch
+// CHECK:      %[[LHS:.+]] = linalg.generic {{.*}} outs(%{{.*}} : tensor<?x3x4xi8>)
+// CHECK:        arith.cmpi eq
+// CHECK:        arith.select
+// CHECK:        tensor.extract
+// CHECK:      %[[RHS:.+]] = linalg.generic {{.*}} outs(%{{.*}} : tensor<?x4x5xi8>)
+// CHECK:      linalg.quantized_batch_matmul ins(%[[LHS]], %[[RHS]], %{{.+}}, %{{.+}} : tensor<?x3x4xi8>, tensor<?x4x5xi8>, i32, i32)
+func.func @torch.aten.matmul$quantized_dynamic_batch(%arg0: !torch.vtensor<[?,3,4],si8>, %arg1: !torch.vtensor<[?,4,5],si8>) -> !torch.vtensor<[?,3,5],si32> {
+  %float5.000000e-01 = torch.constant.float 5.000000e-01
+  %int3 = torch.constant.int 3
+  %0 = torch.aten._make_per_tensor_quantized_tensor %arg0, %float5.000000e-01, %int3 : !torch.vtensor<[?,3,4],si8>, !torch.float, !torch.int -> !torch.vtensor<[?,3,4],!torch.qint8>
+  %1 = torch.aten._make_per_tensor_quantized_tensor %arg1, %float5.000000e-01, %int3 : !torch.vtensor<[?,4,5],si8>, !torch.float, !torch.int -> !torch.vtensor<[?,4,5],!torch.qint8>
+  %2 = torch.aten.matmul %0, %1 : !torch.vtensor<[?,3,4],!torch.qint8>, !torch.vtensor<[?,4,5],!torch.qint8> -> !torch.vtensor<[?,3,5],si32>
+  return %2 : !torch.vtensor<[?,3,5],si32>
+}
+
+// -----
+
+// A quantized operand whose zero point is not known, here a function argument.
+func.func @torch.aten.matmul$quantized_unknown_zero_point(%arg0: !torch.vtensor<[2,3,4],!torch.qint8>, %arg1: !torch.vtensor<[2,4,5],!torch.qint8>) -> !torch.vtensor<[2,3,5],si32> {
+  // expected-error @+1 {{failed to legalize operation 'torch.aten.matmul'}}
+  %0 = torch.aten.matmul %arg0, %arg1 : !torch.vtensor<[2,3,4],!torch.qint8>, !torch.vtensor<[2,4,5],!torch.qint8> -> !torch.vtensor<[2,3,5],si32>
+  return %0 : !torch.vtensor<[2,3,5],si32>
 }
 
 // -----

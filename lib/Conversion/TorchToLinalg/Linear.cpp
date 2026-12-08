@@ -313,6 +313,12 @@ public:
     getZeroPoint(op.getSelf(), lhsZeroPoint);
     getZeroPoint(op.getOther(), rhsZeroPoint);
 
+    if ((isQuantizedTensor(op.getSelf()) && !lhsZeroPoint) ||
+        (isQuantizedTensor(op.getOther()) && !rhsZeroPoint)) {
+      return rewriter.notifyMatchFailure(
+          op, "unsupported: quantized aten.matmul operand without a known "
+              "zero point");
+    }
     if (static_cast<bool>(lhsZeroPoint) != static_cast<bool>(rhsZeroPoint)) {
       return rewriter.notifyMatchFailure(
           op, "unsupported: aten.matmul with mixed quantization");
@@ -555,7 +561,14 @@ public:
             castIndexToInt64(rewriter, loc, rhsBroadcastToShape[i]);
       }
 
-      // Broadcast the batch dimensions of both the matrices.
+      // Broadcast the batch dimensions of both the matrices. A dynamic batch
+      // dimension may be 1 at run time, so it is broadcast as numpy does.
+      auto dynamicBatchDims = [](RankedTensorType type) {
+        SmallVector<bool> dims(type.getRank(), false);
+        for (int64_t i = 0, e = type.getRank() - 2; i < e; ++i)
+          dims[i] = type.isDynamicDim(i);
+        return dims;
+      };
       Value broadcastedLhs, broadcastedRhs;
       SmallVector<int64_t> lhsTargetShape =
           llvm::to_vector(llvm::map_range(lhsBroadcastToShape, [](Value v) {
@@ -566,7 +579,7 @@ public:
           lhsTargetShape, lhsType.getElementType(), lhsType.getEncoding());
       if (failed(torch_to_linalg::broadcastToGivenShape(
               op, rewriter, lhs, lhsBroadcastToShape, lhsBroadcastType,
-              broadcastedLhs))) {
+              broadcastedLhs, dynamicBatchDims(lhsType)))) {
         return rewriter.notifyMatchFailure(
             op, "unable to perform broadcast operation");
       }
@@ -578,7 +591,7 @@ public:
           rhsTargetShape, rhsType.getElementType(), rhsType.getEncoding());
       if (failed(torch_to_linalg::broadcastToGivenShape(
               op, rewriter, rhs, rhsBroadcastToShape, rhsBroadcastType,
-              broadcastedRhs))) {
+              broadcastedRhs, dynamicBatchDims(rhsType)))) {
         return rewriter.notifyMatchFailure(
             op, "unable to perform broadcast operation");
       }
@@ -680,6 +693,13 @@ public:
         rewriter.replaceOpWithNewOp<tensor::CastOp>(op, newResultType,
                                                     expandResult);
         return success();
+      }
+
+      // The generic below multiplies and accumulates in floating point.
+      if (!isa<mlir::FloatType>(lhsType.getElementType())) {
+        return rewriter.notifyMatchFailure(
+            op, "unsupported: integer aten.matmul with more than one dynamic "
+                "batch dimension");
       }
 
       SmallVector<AffineExpr> lhsExpr;

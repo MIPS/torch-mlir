@@ -456,7 +456,7 @@ func.func @test_qlinearmatmul_3D(%arg0: !torch.vtensor<[2,2,4],ui8>, %arg1: !tor
   // CHECK-DAG: %[[CCSCALE:.+]] = torch.aten.item %[[RESH5]] : !torch.vtensor<[],f32> -> !torch.float
   // CHECK-DAG: %[[LHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0, %[[ASCALE]], %[[AZP]] : !torch.vtensor<[2,2,4],ui8>, !torch.float, !torch.int -> !torch.vtensor<[2,2,4],!torch.quint8>
   // CHECK-DAG: %[[RHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg3, %[[BSCALE]], %[[BZP]] : !torch.vtensor<[2,4,3],ui8>, !torch.float, !torch.int -> !torch.vtensor<[2,4,3],!torch.quint8>
-  // CHECK: %[[MM:.+]] = torch.aten.bmm %[[LHS]], %[[RHS]] : !torch.vtensor<[2,2,4],!torch.quint8>, !torch.vtensor<[2,4,3],!torch.quint8> -> !torch.vtensor<[2,2,3],si32>
+  // CHECK: %[[MM:.+]] = torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[2,2,4],!torch.quint8>, !torch.vtensor<[2,4,3],!torch.quint8> -> !torch.vtensor<[2,2,3],si32>
   // CHECK: %[[CSCALE:.+]] = torch.aten.mul.float %[[ASCALE]], %[[BSCALE]] : !torch.float, !torch.float -> !torch.float
   // CHECK: %[[ZERO:.+]] = torch.constant.int 0
   // CHECK: %[[QC:.+]] = torch.aten._make_per_tensor_quantized_tensor %[[MM]], %[[CSCALE]], %[[ZERO]] : !torch.vtensor<[2,2,3],si32>, !torch.float, !torch.int -> !torch.vtensor<[2,2,3],!torch.qint32>
@@ -466,6 +466,54 @@ func.func @test_qlinearmatmul_3D(%arg0: !torch.vtensor<[2,2,4],ui8>, %arg1: !tor
   // CHECK: %[[OUT:.+]] = torch.aten.int_repr %[[QO]] : !torch.vtensor<[2,2,3],!torch.quint8> -> !torch.vtensor<[2,2,3],ui8>
   // CHECK: return %[[OUT]]
   return %0 : !torch.vtensor<[2,2,3],ui8>
+}
+
+// -----
+
+// CHECK-LABEL: @test_qlinearmatmul_4D
+func.func @test_qlinearmatmul_4D(%arg0: !torch.vtensor<[1,2,3,4],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[1,2,4,5],ui8>, %arg4: !torch.vtensor<[],f32>, %arg5: !torch.vtensor<[],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,2,3,5],ui8> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[1,2,3,4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[1,2,4,5],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[1,2,3,5],ui8>
+  // CHECK-DAG: %[[LHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0, {{.+}} -> !torch.vtensor<[1,2,3,4],!torch.quint8>
+  // CHECK-DAG: %[[RHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg3, {{.+}} -> !torch.vtensor<[1,2,4,5],!torch.quint8>
+  // CHECK: torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[1,2,3,4],!torch.quint8>, !torch.vtensor<[1,2,4,5],!torch.quint8> -> !torch.vtensor<[1,2,3,5],si32>
+  return %0 : !torch.vtensor<[1,2,3,5],ui8>
+}
+
+// -----
+
+// CHECK-LABEL: @test_qlinearmatmul_3D_2D
+func.func @test_qlinearmatmul_3D_2D(%arg0: !torch.vtensor<[2,3,4],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[4,5],ui8>, %arg4: !torch.vtensor<[],f32>, %arg5: !torch.vtensor<[],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3,5],ui8> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,3,4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[4,5],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3,5],ui8>
+  // CHECK-DAG: %[[LHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg0, {{.+}} -> !torch.vtensor<[2,3,4],!torch.quint8>
+  // CHECK-DAG: %[[RHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %arg3, {{.+}} -> !torch.vtensor<[4,5],!torch.quint8>
+  // CHECK: torch.aten.matmul %[[LHS]], %[[RHS]] : !torch.vtensor<[2,3,4],!torch.quint8>, !torch.vtensor<[4,5],!torch.quint8> -> !torch.vtensor<[2,3,5],si32>
+  return %0 : !torch.vtensor<[2,3,5],ui8>
+}
+
+// -----
+
+// A 1-D operand next to a batched one is made a matrix, a column here, and the
+// product is squeezed to the result shape.
+// CHECK-LABEL: @test_qlinearmatmul_3D_1D
+// CHECK: %[[B:.+]] = torch.aten.unsqueeze %arg3, %{{.+}} : !torch.vtensor<[4],ui8>, !torch.int -> !torch.vtensor<[4,1],ui8>
+// CHECK: %[[RHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %[[B]], {{.+}} -> !torch.vtensor<[4,1],!torch.quint8>
+// CHECK: %[[MM:.+]] = torch.aten.matmul %{{.+}}, %[[RHS]] : !torch.vtensor<[2,3,4],!torch.quint8>, !torch.vtensor<[4,1],!torch.quint8> -> !torch.vtensor<[2,3,1],si32>
+// CHECK: torch.aten.squeeze.dim %[[MM]], %{{.+}} : !torch.vtensor<[2,3,1],si32>, !torch.int -> !torch.vtensor<[2,3],si32>
+func.func @test_qlinearmatmul_3D_1D(%arg0: !torch.vtensor<[2,3,4],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[4],ui8>, %arg4: !torch.vtensor<[],f32>, %arg5: !torch.vtensor<[],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3],ui8> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[2,3,4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,3],ui8>
+  return %0 : !torch.vtensor<[2,3],ui8>
+}
+
+// -----
+
+// CHECK-LABEL: @test_qlinearmatmul_1D_3D
+// CHECK: %[[A:.+]] = torch.aten.unsqueeze %arg0, %{{.+}} : !torch.vtensor<[4],ui8>, !torch.int -> !torch.vtensor<[1,4],ui8>
+// CHECK: %[[LHS:.+]] = torch.aten._make_per_tensor_quantized_tensor %[[A]], {{.+}} -> !torch.vtensor<[1,4],!torch.quint8>
+// CHECK: %[[MM:.+]] = torch.aten.matmul %[[LHS]], %{{.+}} : !torch.vtensor<[1,4],!torch.quint8>, !torch.vtensor<[2,4,5],!torch.quint8> -> !torch.vtensor<[2,1,5],si32>
+// CHECK: torch.aten.squeeze.dim %[[MM]], %{{.+}} : !torch.vtensor<[2,1,5],si32>, !torch.int -> !torch.vtensor<[2,5],si32>
+func.func @test_qlinearmatmul_1D_3D(%arg0: !torch.vtensor<[4],ui8>, %arg1: !torch.vtensor<[],f32>, %arg2: !torch.vtensor<[],ui8>, %arg3: !torch.vtensor<[2,4,5],ui8>, %arg4: !torch.vtensor<[],f32>, %arg5: !torch.vtensor<[],ui8>, %arg6: !torch.vtensor<[],f32>, %arg7: !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,5],ui8> attributes {torch.onnx_meta.ir_version = 7 : si64, torch.onnx_meta.opset_version = 21 : si64, torch.onnx_meta.producer_name = "backend-test", torch.onnx_meta.producer_version = ""} {
+  %0 = torch.operator "onnx.QLinearMatMul"(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7) : (!torch.vtensor<[4],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[2,4,5],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>, !torch.vtensor<[],f32>, !torch.vtensor<[],ui8>) -> !torch.vtensor<[2,5],ui8>
+  return %0 : !torch.vtensor<[2,5],ui8>
 }
 
 // -----
